@@ -40,12 +40,12 @@ internal sealed class FileListView : ListView
     /// <summary>
     /// Draws the rows here instead of leaving it to the native control, so selected rows can be
     /// the theme's colour (the dark scheme's orange); the native dark theme picks its own. Column
-    /// headers stay native. Used in dark mode only; light mode keeps the standard Windows look.
+    /// headers are drawn here too, as the native ones have unreadable black text. Used in dark mode only; light mode keeps the standard Windows look.
     /// </summary>
     public void UseThemedRows()
     {
         OwnerDraw = true;
-        DrawColumnHeader += (_, e) => e.DrawDefault = true;
+        DrawColumnHeader += OnDrawColumnHeader;
         DrawItem += (_, _) => { }; // each cell, including its background, is drawn in DrawSubItem
         DrawSubItem += OnDrawSubItem;
     }
@@ -53,6 +53,26 @@ internal sealed class FileListView : ListView
     private const TextFormatFlags CellFlags =
         TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis
         | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
+    private void OnDrawColumnHeader(object? sender, DrawListViewColumnHeaderEventArgs e)
+    {
+        // The native dark header draws black text on grey; draw it in the theme's colours instead.
+        var g = e.Graphics;
+        var bounds = e.Bounds;
+        using (var back = new SolidBrush(Theme.Surface))
+            g.FillRectangle(back, bounds);
+        using (var line = new Pen(Theme.Divider))
+        {
+            g.DrawLine(line, bounds.Right - 1, bounds.Top + 3, bounds.Right - 1, bounds.Bottom - 4);
+            g.DrawLine(line, bounds.Left, bounds.Bottom - 1, bounds.Right, bounds.Bottom - 1);
+        }
+        int pad = LogicalToDeviceUnits(6);
+        var textRect = Rectangle.FromLTRB(bounds.X + pad, bounds.Y, bounds.Right - pad, bounds.Bottom);
+        var flags = CellFlags;
+        if (e.Header?.TextAlign == HorizontalAlignment.Right)
+            flags |= TextFormatFlags.Right;
+        TextRenderer.DrawText(g, e.Header?.Text ?? "", Font, textRect, Theme.ChromeText, flags);
+    }
 
     private void OnDrawSubItem(object? sender, DrawListViewSubItemEventArgs e)
     {

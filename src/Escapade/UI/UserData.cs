@@ -276,6 +276,13 @@ internal sealed class UserData : IDisposable
         _historyTimer.Start();
     }
 
+    public void RecordFileOpen(string filePath)
+    {
+        History.FileOpened(filePath, DateTime.UtcNow);
+        _historyTimer.Stop();
+        _historyTimer.Start();
+    }
+
     public void ForgetVisits(string path)
     {
         if (History.Remove(path))

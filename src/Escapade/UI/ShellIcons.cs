@@ -12,7 +12,7 @@ namespace Escapade.UI;
 /// </summary>
 internal static class ShellIcons
 {
-    public static Bitmap? Small(string location)
+    public static Bitmap? Large(string location)
     {
         var info = default(SHFILEINFOW);
         uint size = (uint)Marshal.SizeOf<SHFILEINFOW>();
@@ -20,17 +20,17 @@ internal static class ShellIcons
         if (PathUtil.IsComputerRoot(location))
         {
             using var pidl = new Shell32.PIDL(Shell32.KNOWNFOLDERID.FOLDERID_ComputerFolder);
-            ok = SHGetFileInfo(pidl.DangerousGetHandle(), 0, ref info, size, SHGFI_ICON | SHGFI_SMALLICON | SHGFI_PIDL);
+            ok = SHGetFileInfo(pidl.DangerousGetHandle(), 0, ref info, size, SHGFI_ICON | SHGFI_PIDL);
         }
         else if (IsOnLocalDisk(location))
         {
-            ok = SHGetFileInfo(location, 0, ref info, size, SHGFI_ICON | SHGFI_SMALLICON);
+            ok = SHGetFileInfo(location, 0, ref info, size, SHGFI_ICON);
         }
         else
         {
             // A network or removable location (a bookmark, say) could stall the UI thread while
             // the shell looks; the generic folder icon needs no disk access.
-            ok = SHGetFileInfo(location, FILE_ATTRIBUTE_DIRECTORY, ref info, size, SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+            ok = SHGetFileInfo(location, FILE_ATTRIBUTE_DIRECTORY, ref info, size, SHGFI_ICON | SHGFI_USEFILEATTRIBUTES);
         }
         if (ok == 0 || info.hIcon == 0)
             return null;

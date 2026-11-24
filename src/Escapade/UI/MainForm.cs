@@ -135,7 +135,7 @@ internal sealed class MainForm : Form
             Padding = new Padding(2, 4, 2, 4),
             Visible = false,
         };
-        _rail.ImageScalingSize = SystemInformation.SmallIconSize;
+        _rail.ImageScalingSize = SystemInformation.IconSize;
         _railLine = new Panel { Dock = DockStyle.Left, Width = 1, BackColor = Theme.Divider, Visible = false };
         var toolbarLine = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Theme.Divider };
 
@@ -206,6 +206,7 @@ internal sealed class MainForm : Form
             _data.RecordVisit(path);
             CheckRepoHint(pane, path);
         };
+        pane.FileOpened += _data.RecordFileOpen;
         pane.Shortcut = id => _data.Keymap.ShortcutFor(id);
         pane.TabsChanged += OnTabsChanged;
         pane.TabMoveRequested += (from, tab) =>
@@ -359,6 +360,7 @@ internal sealed class MainForm : Form
             [C.NewFolder] = () => _active.CreateFolder(),
             [C.SelectAll] = () => _active.SelectAll(),
             [C.Reveal] = () => _active.RevealInExplorer(),
+            [C.OpenIn] = ShowOpenIn,
             [C.WindowsMenu] = () => _active.ShowWindowsMenu(),
             [C.OpenInNewTab] = () => _active.OpenFocusedInNewTab(),
             [C.Undo] = () => StepHistory(1, undo: true),
@@ -763,6 +765,34 @@ internal sealed class MainForm : Form
             items.Add(item);
             return item;
         }
+    }
+
+    private void ShowOpenIn()
+    {
+        var folder = _active.CurrentPath;
+        if (PathUtil.IsComputerRoot(folder) || !Directory.Exists(folder))
+        {
+            _active.ShowError("This location isn't a folder that other programs can open.");
+            return;
+        }
+        var pane = _active;
+        PaletteResults Results(string query)
+        {
+            var words = Fuzzy.Words(query);
+            var items = new List<PaletteItem>();
+            foreach (var target in OpenInTargets.Available())
+            {
+                if (Fuzzy.Match(words, target.Name) is not { } match)
+                    continue;
+                items.Add(new PaletteItem(target.Name, folder, null, match.Positions, [], _ =>
+                {
+                    if (OpenInTargets.Open(target, folder) is { } error)
+                        pane.ShowError(error);
+                }));
+            }
+            return new PaletteResults(items, "Enter opens the current folder in the chosen program");
+        }
+        ShowPalette(Results, "");
     }
 
     private PaletteResults WorkspaceResults(string query)
@@ -1302,10 +1332,46 @@ internal sealed class MainForm : Form
             items.Add(item);
         }
 
+        AddSuggestedBookmarks(items);
+
         items.Add(new ToolStripSeparator());
         var edit = new ToolStripMenuItem("Edit the bookmarks file…");
         edit.Click += (_, _) => _data.EditBookmarks(this);
         items.Add(edit);
+    }
+
+    private const int SuggestionCount = 5;
+
+    /// <summary>Adds the most-used folders that aren't bookmarked yet, for one-click bookmarking.</summary>
+    private void AddSuggestedBookmarks(ToolStripItemCollection items)
+    {
+        var places = Places().Select(p => p.Path).ToList();
+        var suggestions = _data.History.Suggest(DateTime.UtcNow, path =>
+            _data.Bookmarks.Contains(path)
+            || !Directory.Exists(path)
+            || (Path.GetPathRoot(path) is { } root && PathUtil.SameLocation(root, path)) // a drive's root
+            || places.Any(place => IsSameOrAncestor(path, place)),                       // Home, Desktop… and the folders above them
+            SuggestionCount);
+        if (suggestions.Count == 0)
+            return;
+
+        items.Add(new ToolStripSeparator());
+        items.Add(new ToolStripLabel("Suggested: most used, not bookmarked") { Enabled = false });
+        foreach (var suggestion in suggestions)
+        {
+            var path = suggestion.Path;
+            var item = new ToolStripMenuItem($"Bookmark “{PathUtil.ShortName(path)}”".Replace("&", "&&")) { ToolTipText = path };
+            item.Click += (_, _) => _active.ShowInfo(_data.ToggleBookmark(path));
+            items.Add(item);
+        }
+    }
+
+    private static bool IsSameOrAncestor(string path, string descendant)
+    {
+        path = Path.TrimEndingDirectorySeparator(path);
+        descendant = Path.TrimEndingDirectorySeparator(descendant);
+        return descendant.Equals(path, StringComparison.OrdinalIgnoreCase)
+            || descendant.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
     // ------------------------------------------------------------------
@@ -1569,6 +1635,7 @@ internal sealed class MainForm : Form
 
         var left = _left.CurrentPath;
         var show = Shortcut(C.ToggleLeftPane) is { } key ? $"Click or press {key} to show it" : "Click to show it";
+        _rail.Items.Add(SectionLabel("◧", "Left pane's folder"));
         _rail.Items.Add(RailButton(left, $"Left pane: {PathUtil.ToDisplay(left)}\n{show}", () =>
         {
             SetLeftCollapsed(false, focus: true);
@@ -1577,7 +1644,10 @@ internal sealed class MainForm : Form
 
         var bookmarks = _data.Bookmarks.Items;
         if (bookmarks.Count > 0)
+        {
             _rail.Items.Add(new ToolStripSeparator());
+            _rail.Items.Add(SectionLabel("★", "Bookmarks"));
+        }
         for (int i = 0; i < bookmarks.Count; i++)
         {
             var bookmark = bookmarks[i];
@@ -1586,9 +1656,11 @@ internal sealed class MainForm : Form
         }
 
         _rail.Items.Add(new ToolStripSeparator());
+        _rail.Items.Add(SectionLabel("⌂", "Places"));
         foreach (var (name, path) in Places())
             _rail.Items.Add(RailButton(path, $"{name}\n{path}", () => OpenInRight(path)));
         _rail.Items.Add(new ToolStripSeparator());
+        _rail.Items.Add(SectionLabel("▤", "Drives"));
 
         foreach (var drive in DriveInfo.GetDrives())
         {
@@ -1597,6 +1669,16 @@ internal sealed class MainForm : Form
         }
         _rail.ResumeLayout();
     }
+
+    /// <summary>A small glyph, left-aligned above the first button of a rail section.</summary>
+    private static ToolStripLabel SectionLabel(string glyph, string tip) => new(glyph)
+    {
+        Font = new Font("Segoe UI Symbol", 9f),
+        ForeColor = Theme.ChromeText,
+        ToolTipText = tip,
+        Margin = new Padding(0),
+        Padding = new Padding(0),
+    };
 
     private ToolStripButton RailButton(string location, string tip, Action onClick)
     {
@@ -1607,7 +1689,7 @@ internal sealed class MainForm : Form
             Padding = new Padding(3),
             Margin = new Padding(0, 1, 0, 1),
         };
-        if (ShellIcons.Small(location) is { } image)
+        if (ShellIcons.Large(location) is { } image)
         {
             _railImages.Add(image);
             button.Image = image;

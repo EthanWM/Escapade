@@ -35,7 +35,8 @@ public static class CommandCatalog
     public const string NewFolder = "file.newFolder";
     public const string SelectAll = "file.selectAll";
     public const string Reveal = "file.revealInExplorer";
-    public const string WindowsMenu = "file.windowsMenu";
+    public const string OpenIn = "file.openLocationIn";
+    public const string WindowsMenu ="file.windowsMenu";
     public const string Undo = "edit.undo";
     public const string Redo = "edit.redo";
     public const string ToggleBookmark = "bookmarks.toggle";
@@ -98,6 +99,7 @@ public static class CommandCatalog
             new(SelectAll, "Select all", L, "ctrl+a"),
             new(Reveal, "Reveal in Explorer", L, "ctrl+shift+e"),
             new(OpenInNewTab, "Open the folder in a new tab", L, "ctrl+enter"),
+            new(OpenIn, "Open current location in…", A),
             new(WindowsMenu, "Show the Windows context menu", L),
             new(Undo, "Undo", L, "ctrl+z"),
             new(Redo, "Redo", L, "ctrl+y", "ctrl+shift+z"),

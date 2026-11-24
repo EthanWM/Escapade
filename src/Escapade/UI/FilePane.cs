@@ -165,6 +165,8 @@ internal sealed class FilePane : UserControl
         _list.Columns.Add(ColumnNames[3], 80, HorizontalAlignment.Right);
         _list.RetrieveVirtualItem += OnRetrieveVirtualItem;
         _list.KeyDown += OnListKeyDown;
+        _list.KeyUp += OnListKeyUp;
+        _list.LostFocus += (_, _) => _backHeld = false;
         _list.KeyPress += OnListKeyPress;
         _list.MouseDown += OnListMouseDown;
         _list.MouseDoubleClick += OnListMouseDoubleClick;
@@ -267,6 +269,9 @@ internal sealed class FilePane : UserControl
     /// Not raised for being bounced back from a folder that failed, or for the start-up folder.
     /// </summary>
     public event Action<string>? Visited;
+
+    /// <summary>A file was opened from this pane. The argument is its full path.</summary>
+    public event Action<string>? FileOpened;
 
     /// <summary>The current shortcut for a command id ("F2"), or null if it has none. Set by the main window.</summary>
     [Browsable(false)]
@@ -1189,6 +1194,14 @@ internal sealed class FilePane : UserControl
         e.Item = item;
     }
 
+    private bool _backHeld; // Backspace is down and hasn't been released since it first went down
+
+    private void OnListKeyUp(object? sender, KeyEventArgs e)
+    {
+        if (e.KeyCode == Keys.Back)
+            _backHeld = false;
+    }
+
     private void OnListKeyDown(object? sender, KeyEventArgs e)
     {
         // Only the fixed keys that belong to the list itself. Everything rebindable (F2, F5, Del...)
@@ -1201,10 +1214,12 @@ internal sealed class FilePane : UserControl
 
             case Keys.Back:
                 // With a filter active, Backspace edits it. Otherwise it goes up, like classic Explorer.
+                // Auto-repeat never goes up: holding it to clear a filter must stop at the empty filter.
                 if (_filter.Length > 0)
                     SetFilter(_filter[..^1]);
-                else
+                else if (!_backHeld)
                     GoUp();
+                _backHeld = true;
                 break;
 
             case Keys.Control | Keys.Back:
@@ -1520,11 +1535,13 @@ internal sealed class FilePane : UserControl
 
         foreach (var file in files)
         {
-            if (ShellLauncher.Open(PathUtil.Combine(_location, file), this) is { } error)
+            var path = PathUtil.Combine(_location, file);
+            if (ShellLauncher.Open(path, this) is { } error)
             {
                 ShowError(error);
                 break;
             }
+            FileOpened?.Invoke(path);
         }
     }
 
