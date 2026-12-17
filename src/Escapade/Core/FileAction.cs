@@ -40,15 +40,21 @@ internal sealed class FileAction
 {
     private static readonly StringComparer PathComparer = StringComparer.OrdinalIgnoreCase;
 
-    private FileAction(ActionKind kind, IReadOnlyList<string> sources, string target)
+    private FileAction(ActionKind kind, IReadOnlyList<string> sources, string target, bool renameOnCollision = false)
     {
         Kind = kind;
         Sources = sources;
         Target = target;
+        RenameOnCollision = renameOnCollision;
     }
 
-    public static FileAction Copy(IReadOnlyList<string> sources, string destinationFolder) =>
-        new(ActionKind.Copy, sources, destinationFolder);
+    /// <param name="renameOnCollision">
+    /// Give copies that would collide a new name ("Report - Copy.txt") instead of asking whether to
+    /// replace. Needed for copying into the items' own folder, where the shell would otherwise stop
+    /// on a conflict dialog.
+    /// </param>
+    public static FileAction Copy(IReadOnlyList<string> sources, string destinationFolder, bool renameOnCollision = false) =>
+        new(ActionKind.Copy, sources, destinationFolder, renameOnCollision);
 
     public static FileAction Move(IReadOnlyList<string> sources, string destinationFolder) =>
         new(ActionKind.Move, sources, destinationFolder);
@@ -66,6 +72,9 @@ internal sealed class FileAction
 
     /// <summary>Copy/Move: destination folder. Rename: new name. NewFolder: folder name. Recycle: unused.</summary>
     public string Target { get; }
+
+    /// <summary>Copy only: collisions get a new name rather than a replace prompt (see <see cref="Copy"/>).</summary>
+    public bool RenameOnCollision { get; }
 
     public IReadOnlyList<ItemChange> Changes { get; private set; } = [];
 

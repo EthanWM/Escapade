@@ -37,7 +37,10 @@ internal static class FileActionRunner
         switch (action.Kind)
         {
             case ActionKind.Copy:
-                result = await FileOperationRunner.RunAsync(owner, FileOperationRunner.Standard,
+                var copyFlags = action.RenameOnCollision
+                    ? FileOperationRunner.Standard | ShellFileOperations.OperationFlags.RenameOnCollision
+                    : FileOperationRunner.Standard;
+                result = await FileOperationRunner.RunAsync(owner, copyFlags,
                     b => b.Operations.QueueCopyOperation(sources.Select(b.Item).ToList(), b.Folder(action.Target)));
                 break;
             case ActionKind.Move:

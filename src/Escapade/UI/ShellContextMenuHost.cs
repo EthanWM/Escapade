@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Escapade.Core;
 using Vanara.PInvoke;
@@ -24,6 +25,7 @@ internal sealed class ShellContextMenuHost : IDisposable
 {
     private const uint FirstCommandId = 1;
     private const uint LastCommandId = 0x7FFF;
+    private const int SlowPhaseMs = 1000;
 
     private static readonly Guid IID_IContextMenu = typeof(IContextMenu).GUID;
 
@@ -43,16 +45,69 @@ internal sealed class ShellContextMenuHost : IDisposable
         _pidls = pidls;
     }
 
+    /// <summary>What the menu is for, in the slow-menu log.</summary>
+    public string Label { get; private set; } = "";
+
+    /// <summary>
+    /// Loads the shell extensions behind the Windows menu ahead of time, so the first "Show more
+    /// options" doesn't pay for it. Loading them is process-wide, so warming on another thread helps
+    /// the UI thread later: measured on a typical machine, the first menu took ~0.5 s cold and ~0.19 s
+    /// after this. Runs on a background STA thread; a misbehaving extension only stalls that thread.
+    /// </summary>
+    public static void Prewarm()
+    {
+        var thread = new Thread(() =>
+        {
+            var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            // A file and a folder: between them they load the "*", AllFilesystemObjects and Directory handlers.
+            foreach (var path in new[] { Path.Join(windows, "win.ini"), windows })
+            {
+                try
+                {
+                    if (!Path.Exists(path))
+                        continue;
+                    using var host = ForPaths([path], 0);
+                    var hmenu = CreatePopupMenu();
+                    if (hmenu == 0)
+                        return;
+                    try
+                    {
+                        host._menu!.QueryContextMenu(hmenu, 0, FirstCommandId, LastCommandId, CMF.CMF_NORMAL | CMF.CMF_ITEMMENU);
+                    }
+                    finally
+                    {
+                        DestroyMenu(hmenu);
+                    }
+                }
+                catch (Exception)
+                {
+                    // Only an optimisation: the real menu reports its own failures.
+                }
+            }
+        })
+        {
+            IsBackground = true, // never hold the process open
+            Name = "Escapade shell menu prewarm",
+            Priority = ThreadPriority.BelowNormal,
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+    }
+
     /// <summary>The menu for items that share one parent folder (a pane's selection).</summary>
     public static ShellContextMenuHost ForPaths(IReadOnlyList<string> paths, nint owner)
     {
+        var timer = Stopwatch.StartNew();
         var items = paths.Select(p => new ShellItem(p)).ToList();
         var owned = new List<IDisposable>(items);
         try
         {
             var parent = items[0].Parent ?? throw new InvalidOperationException("The item has no parent folder.");
             owned.Add(parent);
-            return ForItems(parent, items, owner, owned);
+            var host = ForItems(parent, items, owner, owned);
+            host.Label = paths.Count == 1 ? paths[0] : $"{paths.Count} items in {PathUtil.GetParent(paths[0])}";
+            host.NoteIfSlow(timer, "creating the menu");
+            return host;
         }
         catch
         {
@@ -68,6 +123,7 @@ internal sealed class ShellContextMenuHost : IDisposable
     /// <summary>The folder background menu (New, Paste, Properties...), as for a right-click on empty space.</summary>
     public static ShellContextMenuHost ForBackground(string folder, nint owner)
     {
+        var timer = Stopwatch.StartNew();
         var shellFolder = PathUtil.IsComputerRoot(folder)
             ? new ShellFolder(KNOWNFOLDERID.FOLDERID_ComputerFolder)
             : new ShellFolder(folder);
@@ -75,7 +131,9 @@ internal sealed class ShellContextMenuHost : IDisposable
         {
             var iid = IID_IContextMenu;
             shellFolder.IShellFolder.CreateViewObject((HWND)owner, iid, out var obj).ThrowIfFailed();
-            return new ShellContextMenuHost((IContextMenu)obj!, [shellFolder], []);
+            var host = new ShellContextMenuHost((IContextMenu)obj!, [shellFolder], []) { Label = $"the background of {PathUtil.ToDisplay(folder)}" };
+            host.NoteIfSlow(timer, "creating the menu");
+            return host;
         }
         catch
         {
@@ -109,7 +167,9 @@ internal sealed class ShellContextMenuHost : IDisposable
             return HRESULT.E_OUTOFMEMORY;
         try
         {
+            var timer = Stopwatch.StartNew();
             var hr = menu.QueryContextMenu(hmenu, 0, FirstCommandId, LastCommandId, flags);
+            NoteIfSlow(timer, "filling the menu (QueryContextMenu)");
             if (hr.Failed)
                 return hr;
 
@@ -127,9 +187,13 @@ internal sealed class ShellContextMenuHost : IDisposable
                 return HRESULT.S_OK;
 
             int offset = command - (int)FirstCommandId;
-            if (intercept(GetVerb(offset)))
+            var verb = GetVerb(offset);
+            if (intercept(verb))
                 return HRESULT.S_OK;
-            return Invoke(owner, offset, null, directory, screen);
+            var invokeTimer = Stopwatch.StartNew();
+            var result = Invoke(owner, offset, null, directory, screen);
+            NoteIfSlow(invokeTimer, $"running the command “{verb ?? $"#{offset}"}”");
+            return result;
         }
         finally
         {
@@ -175,6 +239,7 @@ internal sealed class ShellContextMenuHost : IDisposable
                 return false;
         }
 
+        var timer = Stopwatch.StartNew();
         try
         {
             if (_menu3 is not null)
@@ -198,7 +263,34 @@ internal sealed class ShellContextMenuHost : IDisposable
         {
             // A misbehaving shell extension must not take the menu down with it.
         }
+        finally
+        {
+            if (m.Msg == WM_INITMENUPOPUP)
+                NoteIfSlow(timer, "opening a submenu (Open with, Send to, or an extension's)");
+        }
         return false;
+    }
+
+    /// <summary>
+    /// The Windows menu runs third-party shell extensions on the UI thread, and one that stalls
+    /// freezes Escapade. Slow steps are written to shell-menu.log in the settings folder so the
+    /// culprit can be found: which step, for which items.
+    /// </summary>
+    private void NoteIfSlow(Stopwatch timer, string step)
+    {
+        if (timer.ElapsedMilliseconds < SlowPhaseMs)
+            return;
+        try
+        {
+            var folder = SettingsFile.DefaultFolder;
+            Directory.CreateDirectory(folder);
+            File.AppendAllText(Path.Join(folder, "shell-menu.log"),
+                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {timer.ElapsedMilliseconds,6} ms  {step}, for {Label}{Environment.NewLine}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Diagnostics only.
+        }
     }
 
     private string? GetVerb(int offset)

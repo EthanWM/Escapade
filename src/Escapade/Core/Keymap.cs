@@ -172,7 +172,7 @@ public sealed class Keymap
         sb.AppendLine("// Escapade keybindings. Changes apply as soon as you save.");
         sb.AppendLine("//");
         sb.AppendLine("// To change a command's keys, uncomment its line and edit it. A command listed here gets");
-        sb.AppendLine("// exactly the keys you give it, replacing its defaults: one key, a list [\"f5\", \"ctrl+c\"],");
+        sb.AppendLine("// exactly the keys you give it, replacing its defaults: one key, a list [\"f5\", \"ctrl+shift+c\"],");
         sb.AppendLine("// or [] to unbind it. A key you give one command is taken from whichever command had it.");
         sb.AppendLine("//");
         sb.AppendLine("// Keys: ctrl, shift, alt, plus a-z, 0-9, f1-f24, enter, esc, tab, space, backspace,");

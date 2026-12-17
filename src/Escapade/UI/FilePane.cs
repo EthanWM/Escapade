@@ -1318,6 +1318,11 @@ internal sealed class FilePane : UserControl
         var open = Add("Open", null, OpenSelection);
         open.ShortcutKeyDisplayString = "Enter";
         menu.Items.Add(new ToolStripSeparator());
+        string? pasteInto = null;
+        var cutItem = Add("Cut", CommandCatalog.Cut, () => CopyToClipboard(cut: true));
+        var copyItem = Add("Copy", CommandCatalog.Copy, () => CopyToClipboard(cut: false));
+        var pasteItem = Add("Paste", CommandCatalog.Paste, () => Paste(pasteInto));
+        menu.Items.Add(new ToolStripSeparator());
         var copy = Add("Copy to other pane", CommandCatalog.CopyToOther, () => RequestTransfer(TransferKind.Copy));
         var move = Add("Move to other pane", CommandCatalog.MoveToOther, () => RequestTransfer(TransferKind.Move));
         menu.Items.Add(new ToolStripSeparator());
@@ -1361,7 +1366,9 @@ internal sealed class FilePane : UserControl
             bool inFolder = !PathUtil.IsComputerRoot(_location);
             int targets = CommandTargets().Count;
             open.Enabled = FocusedEntry() is not null;
-            copy.Enabled = move.Enabled = delete.Enabled = inFolder && targets > 0;
+            copy.Enabled = move.Enabled = delete.Enabled = cutItem.Enabled = copyItem.Enabled = inFolder && targets > 0;
+            pasteInto = PasteTarget(_menuOnBackground ? [] : NativeMenuTargets());
+            pasteItem.Enabled = pasteInto is not null && ShellClipboard.HasFiles();
             rename.Enabled = inFolder && FocusedEntry() is { Kind: not EntryKind.Drive };
             newFolder.Enabled = inFolder;
         };
@@ -1401,6 +1408,9 @@ internal sealed class FilePane : UserControl
 
         try
         {
+            // Building the menu runs every shell extension's handler; it can take a moment. The
+            // cursor goes back to normal by itself once messages flow again (the menu is up).
+            Cursor.Current = Cursors.WaitCursor;
             using var host = paths.Count > 0
                 ? ShellContextMenuHost.ForPaths(paths, Handle)
                 : ShellContextMenuHost.ForBackground(_location, Handle);
@@ -1422,6 +1432,17 @@ internal sealed class FilePane : UserControl
             ShowError($"Couldn't show the Windows menu: {ex.Message}");
         }
     }
+
+    /// <summary>
+    /// Where a context menu's Paste goes, as in Explorer: into the folder (or drive) right-clicked,
+    /// or the folder shown when the menu is for empty space. Null when there's nowhere to paste.
+    /// </summary>
+    private string? PasteTarget(IReadOnlyList<string> menuTargets) => menuTargets switch
+    {
+        [] => PathUtil.IsComputerRoot(_location) ? null : _location,
+        [var one] when Directory.Exists(one) => one,
+        _ => null,
+    };
 
     /// <summary>Paths for the Windows menu: like <see cref="CommandTargets"/>, but drives count too.</summary>
     private List<string> NativeMenuTargets()
@@ -1448,6 +1469,11 @@ internal sealed class FilePane : UserControl
             case "delete" when inFolder:
                 bool permanent = (ModifierKeys & Keys.Shift) != 0;
                 BeginInvoke(() => DeleteSelection(permanent));
+                return true;
+            // Pasted by Escapade so it can be undone. Only plain files: anything else on the
+            // clipboard (items inside a zip, on a phone) is left to the shell, which knows how.
+            case "paste" when ShellClipboard.HasFiles() && PasteTarget(paths) is { } into:
+                BeginInvoke(() => Paste(into));
                 return true;
             case "open" or "explore" when paths.Count == 1 && Directory.Exists(paths[0]):
                 var target = paths[0];
@@ -1646,6 +1672,56 @@ internal sealed class FilePane : UserControl
             return;
         Finish(action, outcome, "Delete");
         NotifyChanged(folder);
+    }
+
+    /// <summary>Ctrl+C / Ctrl+X: the selection onto the clipboard, to paste here, in the other pane or in Explorer.</summary>
+    public void CopyToClipboard(bool cut)
+    {
+        var paths = GetCommandPaths();
+        if (paths.Count == 0)
+            return;
+        if (ShellClipboard.SetFiles(paths, cut) is { } error)
+        {
+            ShowError($"Couldn't use the clipboard: {error}");
+            return;
+        }
+        var what = paths.Count == 1 ? $"“{Path.GetFileName(paths[0])}”" : $"{paths.Count} items";
+        ShowInfo(cut ? $"Cut {what}: paste to move it." : $"Copied {what}.");
+    }
+
+    /// <summary>
+    /// Ctrl+V: pastes files from the clipboard (copied or cut here or in Explorer) into
+    /// <paramref name="into"/>, by default the folder shown. An undoable copy or move.
+    /// </summary>
+    public async void Paste(string? into = null)
+    {
+        if (_editing)
+            return;
+        if (ShellClipboard.GetFiles() is not ({ } paths, var cut))
+        {
+            ShowInfo("There are no files on the clipboard to paste.");
+            return;
+        }
+
+        var folder = into ?? _location;
+        var plan = FileClipboard.Plan(paths, folder, cut);
+        if (plan.Action is not { } action)
+        {
+            if (plan.IsError)
+                ShowError(plan.Message!);
+            else
+                ShowInfo(plan.Message!);
+            return;
+        }
+
+        ClearError();
+        var outcome = await FileActionRunner.DoAsync(action, OwnerHandle());
+        if (IsDisposed)
+            return;
+        Finish(action, outcome, "Paste");
+        if (cut && !outcome.Failed)
+            ShellClipboard.ForgetCut(paths);
+        NotifyChanged(folder, NamesIn(outcome.Select, folder)); // selects what arrived, if this pane shows it
     }
 
     public async void CreateFolder()

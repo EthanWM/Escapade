@@ -16,6 +16,10 @@ internal sealed class MainForm : Form
     private const int SessionSaveDelayMs = 2000;
     private const int TabFilesPerFolder = 5000;
     private const int TabFilesTotal = 50_000;
+    private const int EverythingMaxResults = 100;
+    private const int EverythingPenalty = 10;
+    private const int EverythingDelayMs = 120;
+    private const int EverythingStartWaitMs = 15_000;
 
     private readonly ToolStrip _toolbar;
     private readonly ToolStripDropDownButton _workspaceButton;
@@ -48,6 +52,13 @@ internal sealed class MainForm : Form
     private CommandPalette? _palette;
     private CancellationTokenSource? _tabFilesScan;
     private List<TabFile> _tabFiles = [];
+    private EverythingClient? _everything;
+    private readonly System.Windows.Forms.Timer _everythingDelay = new() { Interval = EverythingDelayMs };
+    private string? _everythingWanted;           // the query waiting to be sent, or in flight
+    private string? _everythingQuery;            // the query _everythingResults answer
+    private List<EverythingResult> _everythingResults = [];
+    private bool _everythingAbsent;              // the last query found no Everything to ask
+    private bool _everythingStarting;            // launched from Ctrl+P, not answering yet
     private bool _undoBusy;
     private bool _showingWorkspace;
     private int _savedSplitterDistance;
@@ -162,6 +173,11 @@ internal sealed class MainForm : Form
         {
             _sessionTimer.Stop();
             SaveSession();
+        };
+        _everythingDelay.Tick += (_, _) =>
+        {
+            _everythingDelay.Stop();
+            SendEverythingQuery();
         };
 
         AutoScaleDimensions = new SizeF(96F, 96F);
@@ -310,6 +326,7 @@ internal sealed class MainForm : Form
     {
         base.OnShown(e);
         _active.FocusList();
+        ShellContextMenuHost.Prewarm(); // after the window is up, so it never delays start-up
     }
 
     protected override void OnResizeEnd(EventArgs e)
@@ -354,6 +371,9 @@ internal sealed class MainForm : Form
             [C.ToggleHidden] = () => _active.ToggleHidden(),
             [C.CopyToOther] = () => _active.RequestTransfer(TransferKind.Copy),
             [C.MoveToOther] = () => _active.RequestTransfer(TransferKind.Move),
+            [C.Copy] = () => _active.CopyToClipboard(cut: false),
+            [C.Cut] = () => _active.CopyToClipboard(cut: true),
+            [C.Paste] = () => _active.Paste(),
             [C.Rename] = () => _active.BeginRename(),
             [C.Delete] = () => _active.DeleteSelection(permanent: false),
             [C.DeletePermanently] = () => _active.DeleteSelection(permanent: true),
@@ -361,6 +381,7 @@ internal sealed class MainForm : Form
             [C.SelectAll] = () => _active.SelectAll(),
             [C.Reveal] = () => _active.RevealInExplorer(),
             [C.OpenIn] = ShowOpenIn,
+            [C.SearchInEverything] = SearchFolderInEverything,
             [C.WindowsMenu] = () => _active.ShowWindowsMenu(),
             [C.OpenInNewTab] = () => _active.OpenFocusedInNewTab(),
             [C.Undo] = () => StepHistory(1, undo: true),
@@ -964,6 +985,7 @@ internal sealed class MainForm : Form
                 _palette = null;
                 _tabFilesScan?.Cancel();
                 _tabFiles = [];
+                ForgetEverythingResults();
             }
         };
         _palette = palette;
@@ -1024,6 +1046,8 @@ internal sealed class MainForm : Form
         }
         if (info.Id.StartsWith(C.SelectTabPrefix, StringComparison.Ordinal))
             return null; // nine "Go to tab N" rows would crowd the list; Ctrl+Tab covers it
+        if (info.Id is C.SearchInEverything && EverythingClient.InstalledPath is null)
+            return null;
         if (info.Id is C.RenameWorkspace)
             return $"Rename the workspace “{_session.Current.Name}”…";
         if (info.Id is C.DeleteWorkspace)
@@ -1086,13 +1110,15 @@ internal sealed class MainForm : Form
         }
 
         // Files and folders inside this workspace's tabs, once there's enough of a query to be selective.
-        if (query.Trim().Length >= 2)
+        var trimmed = query.Trim();
+        if (trimmed.Length >= 2)
         {
             foreach (var file in _tabFiles)
             {
                 if (Fuzzy.Match(words, file.Name) is not { } match)
                     continue;
                 var f = file;
+                seen.Add(Path.Join(file.Folder, file.Name));
                 var item = new PaletteItem(file.Name, file.Folder, $"in a tab · {SideName(file.Pane)}", match.Positions, [], _ =>
                 {
                     GoToTab(_session.Current, f.Pane, f.Tab);
@@ -1102,20 +1128,167 @@ internal sealed class MainForm : Form
             }
         }
 
+        // The whole disk, from Everything: arrives a moment later, and ranks below what you already use.
+        bool askEverything = trimmed.Length >= 2 && !LooksRooted(trimmed);
+        PaletteItem? startEverything = null;
+        if (askEverything)
+        {
+            if (string.Equals(trimmed, _everythingQuery, StringComparison.Ordinal))
+            {
+                foreach (var hit in _everythingResults)
+                {
+                    if (!seen.Add(hit.FullPath) || EverythingItem(words, hit) is not var (score, item))
+                        continue;
+                    found.Add((score - EverythingPenalty, order++, item));
+                }
+            }
+            else
+            {
+                RequestEverything(trimmed);
+            }
+            if (_everythingStarting)
+            {
+                startEverything = new PaletteItem("Starting Everything…", null, "Everything", [], [], _ => { });
+            }
+            else if (_everythingAbsent && EverythingClient.InstalledPath is not null)
+            {
+                startEverything = new PaletteItem("Start Everything to search the whole PC", null, "Everything", [], [],
+                    _ => StartEverything(query));
+            }
+        }
+
         var items = found
             .OrderByDescending(f => searching ? f.Score : 0)
             .ThenBy(f => f.Order)
             .Take(PaletteLimit)
             .Select(f => f.Item)
             .ToList();
+        if (startEverything is not null)
+            items.Add(startEverything);
 
         // A typed absolute path goes straight there. No disk check: that could stall on every keystroke.
-        var trimmed = query.Trim();
         if (LooksRooted(trimmed) && PathUtil.Normalize(trimmed) is { Length: > 0 } typed)
             items.Insert(0, new PaletteItem($"Go to {typed}", null, null, [], [], t => JumpTo(typed, t)));
 
         return new PaletteResults(items,
             "Enter goes there   ·   Ctrl+Enter other pane   ·   Shift+Enter new tab   ·   Shift+Del forgets   ·   > commands");
+    }
+
+    // ------------------------------------------------------------------
+    // Everything (voidtools): whole-disk results in Ctrl+P
+    // ------------------------------------------------------------------
+
+    /// <summary>Asks Everything about <paramref name="query"/> once typing pauses; the palette refreshes when it answers.</summary>
+    private void RequestEverything(string query)
+    {
+        if (string.Equals(query, _everythingWanted, StringComparison.Ordinal))
+            return; // already waiting on it
+        _everythingWanted = query;
+        _everythingDelay.Stop();
+        _everythingDelay.Start();
+    }
+
+    private void SendEverythingQuery()
+    {
+        if (_palette is null || _everythingWanted is not { } query)
+            return;
+        _everything ??= new EverythingClient(this);
+        bool asked = _everything.Search(query, EverythingMaxResults, results =>
+        {
+            if (_palette is null || !string.Equals(query, _everythingWanted, StringComparison.Ordinal))
+                return;
+            _everythingQuery = query;
+            _everythingResults = results;
+            _palette.Requery();
+        });
+        // When it isn't running, the next different query looks again (no polling meanwhile).
+        if (_everythingAbsent == !asked)
+            return;
+        _everythingAbsent = !asked;
+        _palette.Requery(); // so the "Start Everything" row comes or goes
+    }
+
+    private void ForgetEverythingResults()
+    {
+        _everythingDelay.Stop();
+        _everything?.Cancel();
+        _everythingWanted = null;
+        _everythingQuery = null;
+        _everythingResults = [];
+    }
+
+    /// <summary>
+    /// An Everything hit as a palette row, like the other folder rows. Everything matches
+    /// substrings rather than fuzzily, so a hit can come with no letters to mark; it still shows.
+    /// </summary>
+    private (double Score, PaletteItem Item)? EverythingItem(string[] words, EverythingResult hit)
+    {
+        var path = hit.FullPath;
+        if (hit.IsFolder)
+        {
+            if (FolderItem(words, path, null, "Everything", null, t => JumpTo(path, t)) is var (score, item))
+                return (score, item);
+            var parent = Path.GetDirectoryName(path);
+            return (0, new PaletteItem(PathUtil.ShortName(path), parent, "Everything", [], [], t => JumpTo(path, t)));
+        }
+
+        var name = Path.GetFileName(path);
+        var folder = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(name) || folder is null)
+            return null;
+        var match = Fuzzy.Match(words, name);
+        return (match?.Score ?? 0, new PaletteItem(name, folder, "Everything", match?.Positions ?? [], [],
+            t => GoToFile(folder, name, t)));
+    }
+
+    /// <summary>Shows a file in its folder, selected; a tab already on that folder comes forward rather than a new one opening.</summary>
+    private void GoToFile(string folder, string name, PaletteTarget target)
+    {
+        if (_session.Current.FindTab(folder) is var (side, index))
+        {
+            ShowTab(side, index);
+            PaneAt(side).NotifyChanged(folder, [name]);
+            return;
+        }
+        JumpTo(Path.Join(folder, name), target);
+    }
+
+    /// <summary>Starts Everything in the background, then reopens Ctrl+P on <paramref name="query"/> once it answers.</summary>
+    private void StartEverything(string query)
+    {
+        if (EverythingClient.StartInBackground() is { } error)
+        {
+            _active.ShowError(error);
+            return;
+        }
+        _everythingAbsent = false;
+        _everythingStarting = true;
+        ShowPalette(query);
+        var started = Environment.TickCount64;
+        var poll = new System.Windows.Forms.Timer { Interval = 250 };
+        poll.Tick += (_, _) =>
+        {
+            bool running = EverythingClient.IsRunning;
+            if (!running && Environment.TickCount64 - started < EverythingStartWaitMs)
+                return;
+            poll.Dispose();
+            _everythingStarting = false;
+            _everythingWanted = null; // ask again: it answers now, or the start row comes back if it never did
+            _palette?.Requery();
+        };
+        poll.Start();
+    }
+
+    private void SearchFolderInEverything()
+    {
+        var folder = _active.CurrentPath;
+        if (PathUtil.IsComputerRoot(folder))
+        {
+            _active.ShowError("Go into a folder first: Everything searches one folder and everything below it.");
+            return;
+        }
+        if (EverythingClient.SearchIn(folder) is { } error)
+            _active.ShowError(error);
     }
 
     private static string SideName(int side) => side == 0 ? "Left" : "Right";
@@ -1350,7 +1523,7 @@ internal sealed class MainForm : Form
             _data.Bookmarks.Contains(path)
             || !Directory.Exists(path)
             || (Path.GetPathRoot(path) is { } root && PathUtil.SameLocation(root, path)) // a drive's root
-            || places.Any(place => IsSameOrAncestor(path, place)),                       // Home, Desktop… and the folders above them
+            || places.Any(place => PathUtil.IsSameOrInside(place, path)), // Home, Desktop… and the folders above them
             SuggestionCount);
         if (suggestions.Count == 0)
             return;
@@ -1366,13 +1539,6 @@ internal sealed class MainForm : Form
         }
     }
 
-    private static bool IsSameOrAncestor(string path, string descendant)
-    {
-        path = Path.TrimEndingDirectorySeparator(path);
-        descendant = Path.TrimEndingDirectorySeparator(descendant);
-        return descendant.Equals(path, StringComparison.OrdinalIgnoreCase)
-            || descendant.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-    }
 
     // ------------------------------------------------------------------
     // Copy / move between panes
@@ -1741,6 +1907,8 @@ internal sealed class MainForm : Form
             _listening.Dispose();
             _tabFilesScan?.Cancel();
             _sessionTimer.Dispose();
+            _everythingDelay.Dispose();
+            _everything?.Dispose();
             _railImages.ForEach(i => i.Dispose());
             _data.Dispose();
         }

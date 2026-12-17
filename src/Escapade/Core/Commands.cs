@@ -29,6 +29,9 @@ public static class CommandCatalog
     public const string ToggleHidden = "view.toggleHidden";
     public const string CopyToOther = "file.copyToOther";
     public const string MoveToOther = "file.moveToOther";
+    public const string Copy = "file.copy";
+    public const string Cut = "file.cut";
+    public const string Paste = "file.paste";
     public const string Rename = "file.rename";
     public const string Delete = "file.delete";
     public const string DeletePermanently = "file.deletePermanently";
@@ -37,6 +40,7 @@ public static class CommandCatalog
     public const string Reveal = "file.revealInExplorer";
     public const string OpenIn = "file.openLocationIn";
     public const string WindowsMenu ="file.windowsMenu";
+    public const string SearchInEverything = "search.everything";
     public const string Undo = "edit.undo";
     public const string Redo = "edit.redo";
     public const string ToggleBookmark = "bookmarks.toggle";
@@ -92,6 +96,9 @@ public static class CommandCatalog
             new(ToggleHidden, "Show or hide hidden items", A, "ctrl+h"),
             new(CopyToOther, "Copy to the other pane", L, "f5"),
             new(MoveToOther, "Move to the other pane", L, "f6"),
+            new(Copy, "Copy", L, "ctrl+c", "ctrl+insert"),
+            new(Cut, "Cut", L, "ctrl+x"),
+            new(Paste, "Paste", L, "ctrl+v", "shift+insert"),
             new(Rename, "Rename", L, "f2"),
             new(Delete, "Delete (to the Recycle Bin)", L, "delete"),
             new(DeletePermanently, "Delete permanently", L, "shift+delete"),
@@ -100,6 +107,7 @@ public static class CommandCatalog
             new(Reveal, "Reveal in Explorer", L, "ctrl+shift+e"),
             new(OpenInNewTab, "Open the folder in a new tab", L, "ctrl+enter"),
             new(OpenIn, "Open current location in…", A),
+            new(SearchInEverything, "Search this folder in Everything", A),
             new(WindowsMenu, "Show the Windows context menu", L),
             new(Undo, "Undo", L, "ctrl+z"),
             new(Redo, "Redo", L, "ctrl+y", "ctrl+shift+z"),

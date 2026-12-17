@@ -95,6 +95,17 @@ public static class PathUtil
     public static bool SameLocation(string? a, string? b) =>
         a is not null && b is not null && string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>Whether <paramref name="path"/> is <paramref name="folder"/> itself or somewhere inside it.</summary>
+    public static bool IsSameOrInside(string path, string folder)
+    {
+        path = Path.TrimEndingDirectorySeparator(path);
+        folder = Path.TrimEndingDirectorySeparator(folder); // leaves a root's own separator: "C:\"
+        if (path.Equals(folder, StringComparison.OrdinalIgnoreCase))
+            return true;
+        var prefix = Path.EndsInDirectorySeparator(folder) ? folder : folder + Path.DirectorySeparatorChar;
+        return path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Explorer-style unique name: "New folder", then "New folder (2)", "New folder (3)"...</summary>
     public static string UniqueName(string baseName, Func<string, bool> exists)
     {
