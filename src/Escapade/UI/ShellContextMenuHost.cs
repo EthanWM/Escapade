@@ -48,51 +48,12 @@ internal sealed class ShellContextMenuHost : IDisposable
     /// <summary>What the menu is for, in the slow-menu log.</summary>
     public string Label { get; private set; } = "";
 
-    /// <summary>
-    /// Loads the shell extensions behind the Windows menu ahead of time, so the first "Show more
-    /// options" doesn't pay for it. Loading them is process-wide, so warming on another thread helps
-    /// the UI thread later: measured on a typical machine, the first menu took ~0.5 s cold and ~0.19 s
-    /// after this. Runs on a background STA thread; a misbehaving extension only stalls that thread.
-    /// </summary>
-    public static void Prewarm()
-    {
-        var thread = new Thread(() =>
-        {
-            var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-            // A file and a folder: between them they load the "*", AllFilesystemObjects and Directory handlers.
-            foreach (var path in new[] { Path.Join(windows, "win.ini"), windows })
-            {
-                try
-                {
-                    if (!Path.Exists(path))
-                        continue;
-                    using var host = ForPaths([path], 0);
-                    var hmenu = CreatePopupMenu();
-                    if (hmenu == 0)
-                        return;
-                    try
-                    {
-                        host._menu!.QueryContextMenu(hmenu, 0, FirstCommandId, LastCommandId, CMF.CMF_NORMAL | CMF.CMF_ITEMMENU);
-                    }
-                    finally
-                    {
-                        DestroyMenu(hmenu);
-                    }
-                }
-                catch (Exception)
-                {
-                    // Only an optimisation: the real menu reports its own failures.
-                }
-            }
-        })
-        {
-            IsBackground = true, // never hold the process open
-            Name = "Escapade shell menu prewarm",
-            Priority = ThreadPriority.BelowNormal,
-        };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-    }
+    // No prewarming of shell extensions at start-up. It once built a throwaway menu on a background
+    // thread to save ~0.3 s on the first "Show more options", but that loads every extension on every
+    // launch, and some take the loader lock and never let go: Autodesk Inventor's DtBridge.dll loads
+    // DT.dll, whose DllMain waits on a worker thread that can't start while the lock is held. That
+    // froze the whole process, not just the background thread, since any LoadLibrary (the JIT's
+    // included) then waits forever. Extensions now load only when someone opens the menu.
 
     /// <summary>The menu for items that share one parent folder (a pane's selection).</summary>
     public static ShellContextMenuHost ForPaths(IReadOnlyList<string> paths, nint owner)

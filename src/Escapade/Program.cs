@@ -30,6 +30,8 @@ internal static class Program
                 return;
             }
 
+            // Before any shell UI exists: some extensions deadlock any process they load into.
+            ShellExtensionBlocklist.Block(ShellExtensionBlocklist.Known);
             Application.Run(new MainForm(args));
 
             if (RestartRequested && Environment.ProcessPath is { } exe)

@@ -326,7 +326,6 @@ internal sealed class MainForm : Form
     {
         base.OnShown(e);
         _active.FocusList();
-        ShellContextMenuHost.Prewarm(); // after the window is up, so it never delays start-up
     }
 
     protected override void OnResizeEnd(EventArgs e)
