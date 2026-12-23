@@ -75,6 +75,114 @@ public class PaneTabsTests
         Assert.NotNull(pane.Remove(1));
         Assert.False(pane.HasClosed);
     }
+
+    private static PaneTabs FourTabs(int active) => new([new(@"C:\a"), new(@"C:\b"), new(@"C:\c"), new(@"C:\d")], active);
+
+    private static List<string> Selected(PaneTabs pane) => pane.Selected.Select(t => t.Location).ToList();
+
+    [Fact]
+    public void Toggling_starts_from_the_active_tab_and_keeps_tab_order()
+    {
+        var pane = FourTabs(active: 2);
+        Assert.Empty(pane.Selected);
+        pane.ToggleSelected(0);
+        Assert.Equal([@"C:\a", @"C:\c"], Selected(pane));
+        Assert.Equal(2, pane.ActiveIndex);
+
+        pane.ToggleSelected(2); // the active tab can be left out
+        Assert.Equal([@"C:\a"], Selected(pane));
+        pane.ToggleSelected(2);
+        pane.ToggleSelected(0); // back to only the active tab, which is no selection
+        Assert.Empty(pane.Selected);
+    }
+
+    [Fact]
+    public void Range_runs_from_the_active_tab_either_way()
+    {
+        var pane = FourTabs(active: 2);
+        pane.SelectTo(0);
+        Assert.Equal([@"C:\a", @"C:\b", @"C:\c"], Selected(pane));
+        pane.SelectTo(3);
+        Assert.Equal([@"C:\c", @"C:\d"], Selected(pane));
+        pane.SelectTo(2);
+        Assert.Empty(pane.Selected);
+    }
+
+    [Fact]
+    public void Selection_ends_on_switching_or_opening_and_forgets_closed_tabs()
+    {
+        var pane = FourTabs(active: 0);
+        pane.SelectTo(2);
+        pane.Close(1);
+        Assert.Equal([@"C:\a", @"C:\c"], Selected(pane));
+        pane.Close(1);
+        Assert.Empty(pane.Selected);
+
+        pane.SelectTo(1);
+        pane.ActiveIndex = 1;
+        Assert.Empty(pane.Selected);
+        pane.SelectTo(0);
+        pane.Add(@"C:\e");
+        Assert.Empty(pane.Selected);
+    }
+
+    [Fact]
+    public void Extract_leaves_the_neighbour_active_and_isnt_remembered_as_closed()
+    {
+        var pane = FourTabs(active: 1);
+        var taken = pane.Extract([pane.Tabs[2], pane.Tabs[1]], @"C:\home");
+        Assert.Equal([@"C:\b", @"C:\c"], taken.Select(t => t.Location));
+        Assert.Equal([@"C:\a", @"C:\d"], Locations(pane));
+        Assert.Equal(@"C:\d", pane.Active.Location);
+        Assert.False(pane.HasClosed);
+    }
+
+    [Fact]
+    public void Inserting_keeps_the_active_tab_but_replaces_an_unused_placeholder()
+    {
+        var pane = FourTabs(active: 1);
+        pane.InsertRange(0, [new(@"C:\x"), new(@"C:\y")]);
+        Assert.Equal(@"C:\b", pane.Active.Location);
+
+        var taken = pane.Extract(pane.Tabs.ToList(), @"C:\home");
+        pane.InsertRange(1, taken);
+        Assert.Equal([@"C:\x", @"C:\y", @"C:\a", @"C:\b", @"C:\c", @"C:\d"], Locations(pane));
+
+        pane.Extract(taken, @"C:\home");
+        pane.Active.History.Push(@"C:\used");
+        pane.InsertRange(1, [new(@"C:\x")]);
+        Assert.Equal([@"C:\used", @"C:\x"], Locations(pane));
+    }
+
+    [Theory]
+    [InlineData(0, "cabd")]
+    [InlineData(2, "abcd")]
+    [InlineData(4, "abdc")]
+    public void Reorder_moves_one_tab_before_the_index(int index, string expected)
+    {
+        var pane = FourTabs(active: 1);
+        pane.Reorder([pane.Tabs[2]], index);
+        Assert.Equal(expected, string.Concat(pane.Tabs.Select(t => t.Location[^1])));
+        Assert.Equal(@"C:\b", pane.Active.Location);
+    }
+
+    [Fact]
+    public void Reorder_gathers_several_tabs()
+    {
+        var pane = FourTabs(active: 0);
+        pane.Reorder([pane.Tabs[0], pane.Tabs[2]], 3);
+        Assert.Equal("bacd", string.Concat(pane.Tabs.Select(t => t.Location[^1])));
+        Assert.Equal(1, pane.ActiveIndex);
+    }
+
+    [Fact]
+    public void Extracting_every_tab_leaves_the_fallback()
+    {
+        var pane = FourTabs(active: 3);
+        Assert.Equal(4, pane.Extract(pane.Tabs.ToList(), @"C:\home").Count);
+        Assert.Equal([@"C:\home"], Locations(pane));
+        Assert.Equal(@"C:\home", pane.Active.Location);
+    }
 }
 
 public class WorkspaceTests
@@ -91,6 +199,69 @@ public class WorkspaceTests
         Assert.Equal((1, 0), workspace.FindTab(@"C:\dup"));
         Assert.Equal((0, 1), workspace.FindTab(@"C:\dup", onlyPane: 0));
         Assert.Null(workspace.FindTab(@"C:\nope"));
+    }
+
+    [Fact]
+    public void SplitOff_moves_the_tabs_themselves_to_the_right_with_the_left_collapsed()
+    {
+        var a = new TabState(@"C:\a");
+        var b = new TabState(@"C:\b");
+        var c = new TabState(@"C:\c");
+        b.History.Push(@"C:\b\deeper");
+        var source = new Workspace("Main", new PaneTabs([a, b], 1), new PaneTabs([c], 0)) { SplitRatio = 0.3 };
+
+        var made = source.SplitOff("New", [a, b, c], @"C:\home")!;
+
+        Assert.Equal([a, b, c], made.Right.Tabs);
+        Assert.Same(b, made.Right.Active); // the tab in use stays in use
+        Assert.True(made.Right.Active.History.CanGoBack);
+        Assert.Equal((true, 1, 0.3), (made.LeftCollapsed, made.ActivePane, made.SplitRatio));
+        Assert.Equal([@"C:\home", @"C:\home"], source.AllTabs().Select(t => t.Tab.Location));
+    }
+
+    [Fact]
+    public void SplitOff_takes_only_the_given_tabs_and_shows_the_most_recent()
+    {
+        var a = new TabState(@"C:\a") { LastActiveUtc = T0 };
+        var b = new TabState(@"C:\b") { LastActiveUtc = T0.AddMinutes(1) };
+        var c = new TabState(@"C:\c") { LastActiveUtc = T0.AddMinutes(2) };
+        var source = new Workspace("Main", new PaneTabs(@"C:\left"), new PaneTabs([a, b, c], 2)) { ActivePane = 1 };
+
+        var made = source.SplitOff("New", [a, b], @"C:\home")!;
+
+        Assert.Same(b, made.Right.Active);
+        Assert.Equal([c], source.Right.Tabs);
+        Assert.Equal(@"C:\left", source.Left.Active.Location);
+        Assert.Null(source.SplitOff("Nothing", [a], @"C:\home"));
+    }
+
+    [Fact]
+    public void Receive_adds_to_the_pane_in_use_but_never_a_hidden_one()
+    {
+        var target = new Workspace("W", new PaneTabs(@"C:\l"), new PaneTabs(@"C:\r"));
+        target.Receive([new(@"C:\1")]);
+        target.LeftCollapsed = true;
+        target.Receive([new(@"C:\2")]);
+        Assert.Equal([@"C:\l", @"C:\1"], target.Left.Tabs.Select(t => t.Location));
+        Assert.Equal([@"C:\r", @"C:\2"], target.Right.Tabs.Select(t => t.Location));
+        Assert.Equal(@"C:\r", target.Right.Active.Location);
+    }
+
+    [Fact]
+    public void A_deleted_workspace_comes_back_where_it_was_without_becoming_current()
+    {
+        var session = Session.CreateDefault(@"C:\", @"C:\");
+        var a = session.Add(new Workspace("A", new PaneTabs(@"C:\"), new PaneTabs(@"C:\")));
+        var b = session.Add(new Workspace("B", new PaneTabs(@"C:\"), new PaneTabs(@"C:\")));
+        session.Current = b;
+        session.Remove(a);
+        session.Add(new Workspace("a", new PaneTabs(@"C:\"), new PaneTabs(@"C:\")));
+
+        Assert.Same(a, session.ReopenDeleted());
+        Assert.Equal(["Main", "A (2)", "B", "a"], session.Workspaces.Select(w => w.Name));
+        Assert.Same(b, session.Current);
+        Assert.False(session.HasDeleted);
+        Assert.Null(session.ReopenDeleted());
     }
 
     [Fact]

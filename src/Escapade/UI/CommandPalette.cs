@@ -117,8 +117,13 @@ internal sealed class CommandPalette : Form
             Refill(keepIndex: false);
         };
         _list.DrawItem += OnDrawItem;
-        _list.MouseClick += (_, e) =>
+        // MouseUp, not MouseClick: the list box only raises MouseClick while it still has mouse
+        // capture, and it loses capture as soon as the focus hand-off below moves focus to the
+        // search box, which happens before the button comes up. Releasing off the row cancels.
+        _list.MouseUp += (_, e) =>
         {
+            if (e.Button != MouseButtons.Left)
+                return;
             int index = _list.IndexFromPoint(e.Location);
             if (index >= 0)
             {
@@ -128,7 +133,6 @@ internal sealed class CommandPalette : Form
             }
         };
         // Clicks land on the list, but typing should always go to the search box.
-        // Deferred: taking focus away mid-mouse-down would make the list box abandon the click.
         _list.GotFocus += (_, _) => BeginInvoke(_input.Focus);
         Deactivate += (_, _) =>
         {

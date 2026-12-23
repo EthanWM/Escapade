@@ -57,6 +57,13 @@ public static class CommandCatalog
     public const string ImportExplorerTabs = "tab.importExplorer";
     public const string SwitchWorkspace = "workspace.switch";
     public const string NewWorkspace = "workspace.new";
+    public const string ReopenWorkspace = "workspace.reopen";
+    public const string CopyPath = "file.copyPath";
+    public const string CopyPathRelative = "file.copyPathRelative";
+    public const string CopyPathForwardSlashes = "file.copyPathForwardSlashes";
+    public const string CopyPathQuoted = "file.copyPathQuoted";
+    public const string CopyToFolder = "file.copyToFolder";
+    public const string MoveToFolder = "file.moveToFolder";
     public const string RenameWorkspace = "workspace.rename";
     public const string DeleteWorkspace = "workspace.delete";
     public const string RepoWorkspace = "workspace.forRepo";
@@ -96,9 +103,15 @@ public static class CommandCatalog
             new(ToggleHidden, "Show or hide hidden items", A, "ctrl+h"),
             new(CopyToOther, "Copy to the other pane", L, "f5"),
             new(MoveToOther, "Move to the other pane", L, "f6"),
+            new(CopyToFolder, "Copy to a folder…", L, "shift+f5"),
+            new(MoveToFolder, "Move to a folder…", L, "shift+f6"),
             new(Copy, "Copy", L, "ctrl+c", "ctrl+insert"),
             new(Cut, "Cut", L, "ctrl+x"),
             new(Paste, "Paste", L, "ctrl+v", "shift+insert"),
+            new(CopyPath, "Copy the path", L, "ctrl+shift+c"),
+            new(CopyPathRelative, "Copy the path, relative to the git repo", L),
+            new(CopyPathForwardSlashes, "Copy the path, with forward slashes", L),
+            new(CopyPathQuoted, "Copy the path, in quotes", L),
             new(Rename, "Rename", L, "f2"),
             new(Delete, "Delete (to the Recycle Bin)", L, "delete"),
             new(DeletePermanently, "Delete permanently", L, "shift+delete"),
@@ -129,6 +142,7 @@ public static class CommandCatalog
         list.Add(new(NewWorkspace, "New workspace…", A));
         list.Add(new(RenameWorkspace, "Rename this workspace…", A));
         list.Add(new(DeleteWorkspace, "Delete this workspace…", A));
+        list.Add(new(ReopenWorkspace, "Reopen the deleted workspace", A));
         list.Add(new(RepoWorkspace, "Open this git repo's workspace", A, "alt+shift+w"));
         list.Add(new(EditKeybindings, "Edit keybindings", A));
         list.Add(new(EditBookmarks, "Edit the bookmarks file", A));

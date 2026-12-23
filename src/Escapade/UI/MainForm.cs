@@ -60,6 +60,9 @@ internal sealed class MainForm : Form
     private bool _everythingAbsent;              // the last query found no Everything to ask
     private bool _everythingStarting;            // launched from Ctrl+P, not answering yet
     private bool _undoBusy;
+    private bool _wasAway; // another program has been in front since git was last asked
+    private readonly List<string> _recentDestinations = []; // where files were last sent, latest first
+    private const int RecentDestinationLimit = 10;
     private bool _showingWorkspace;
     private int _savedSplitterDistance;
 
@@ -225,12 +228,19 @@ internal sealed class MainForm : Form
         pane.FileOpened += _data.RecordFileOpen;
         pane.Shortcut = id => _data.Keymap.ShortcutFor(id);
         pane.TabsChanged += OnTabsChanged;
-        pane.TabMoveRequested += (from, tab) =>
+        pane.OtherWorkspaces = () => _session.Workspaces.Where(w => w != _session.Current).ToList();
+        // Once the menu it came from has closed, or a palette it opens would lose focus and close too.
+        pane.RunCommand = id => BeginInvoke(_commands[id]);
+        pane.MoveToWorkspaceRequested += MoveToWorkspace;
+        pane.FilesDropped += Transfer;
+        pane.CopyPathRequested += CopyPaths;
+        pane.NewWorkspaceRequested += tabs => NewWorkspace(null, tabs);
+        pane.TabMoveRequested += (from, tabs) =>
         {
             var to = OtherPane(from);
             if (to == _left && LeftCollapsed)
                 SetLeftCollapsed(false, focus: false);
-            to.AddTab(tab);
+            to.AddTabs(tabs);
             to.FocusList();
         };
         return pane;
@@ -322,6 +332,25 @@ internal sealed class MainForm : Form
         ActiveControl = null;
     }
 
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        // Deferred, for the next window to be known: null means another program's, not our palette or a dialog.
+        if (IsHandleCreated && !Disposing)
+            BeginInvoke(() => _wasAway |= ActiveForm is null);
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        if (!_wasAway)
+            return;
+        _wasAway = false;
+        // Commits and edits made in other programs meanwhile.
+        _left.RefreshGit();
+        _right.RefreshGit();
+    }
+
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
@@ -370,6 +399,13 @@ internal sealed class MainForm : Form
             [C.ToggleHidden] = () => _active.ToggleHidden(),
             [C.CopyToOther] = () => _active.RequestTransfer(TransferKind.Copy),
             [C.MoveToOther] = () => _active.RequestTransfer(TransferKind.Move),
+            [C.CopyToFolder] = () => ShowTransferTo(TransferKind.Copy),
+            [C.MoveToFolder] = () => ShowTransferTo(TransferKind.Move),
+            [C.CopyPath] = () => _active.CopyPath(PathStyle.Full),
+            [C.CopyPathRelative] = () => _active.CopyPath(PathStyle.RepoRelative),
+            [C.CopyPathForwardSlashes] = () => _active.CopyPath(PathStyle.ForwardSlashes),
+            [C.CopyPathQuoted] = () => _active.CopyPath(PathStyle.Quoted),
+            [C.ReopenWorkspace] = ReopenWorkspace,
             [C.Copy] = () => _active.CopyToClipboard(cut: false),
             [C.Cut] = () => _active.CopyToClipboard(cut: true),
             [C.Paste] = () => _active.Paste(),
@@ -392,12 +428,12 @@ internal sealed class MainForm : Form
                 _active.NewTab();
                 _active.FocusList();
             },
-            [C.CloseTab] = () => _active.CloseTab(),
+            [C.CloseTab] = () => _active.CloseSelectedTabs(),
             [C.ReopenTab] = () => _active.ReopenClosedTab(),
             [C.NextTab] = () => _active.CycleTab(1),
             [C.PreviousTab] = () => _active.CycleTab(-1),
             [C.TabOverview] = ShowTabOverview,
-            [C.MoveTabToOther] = () => _active.MoveActiveTabToOther(),
+            [C.MoveTabToOther] = () => _active.MoveSelectedTabsToOther(),
             [C.SwitchWorkspace] = () => ShowPalette(WorkspaceResults, ""),
             [C.NewWorkspace] = () => NewWorkspace(null),
             [C.RenameWorkspace] = RenameWorkspace,
@@ -696,18 +732,67 @@ internal sealed class MainForm : Form
         _active.ShowInfo($"Workspace: {workspace.Name}");
     }
 
-    /// <summary>A new workspace starting from the folders on screen now. Asks for a name if not given.</summary>
-    private void NewWorkspace(string? name)
+    /// <summary>
+    /// The tabs a new workspace takes: the selected ones, or else every tab on screen. A hidden left
+    /// pane's tabs stay behind, rather than turning up where they weren't.
+    /// </summary>
+    private (IReadOnlyList<TabState> Tabs, bool Selected) TabsForNewWorkspace()
     {
-        name ??= TextPrompt.Ask(this, "New workspace", "Name:", _session.UniqueName(PathUtil.ShortName(_active.CurrentPath)),
+        FilePane[] panes = LeftCollapsed ? [_right] : [_left, _right];
+        var selected = panes.SelectMany(p => p.Tabs.Selected).ToList();
+        return selected.Count > 0 ? (selected, true) : (panes.SelectMany(p => p.Tabs.Tabs).ToList(), false);
+    }
+
+    /// <summary>What a new workspace would take, for the palette.</summary>
+    private string NewWorkspaceDetail()
+    {
+        var (tabs, selected) = TabsForNewWorkspace();
+        var count = tabs.Count == 1 ? "1 tab" : $"{tabs.Count} tabs";
+        return selected ? $"moves the {count} selected" : $"moves the {count} open now";
+    }
+
+    /// <summary>Moves tabs from this workspace to a new one and goes there. Asks for a name if not given.</summary>
+    /// <param name="tabs">The tabs to move, or null for <see cref="TabsForNewWorkspace"/>.</param>
+    private void NewWorkspace(string? name, IReadOnlyList<TabState>? tabs = null)
+    {
+        tabs ??= TabsForNewWorkspace().Tabs;
+        var named = tabs.Contains(_active.Tabs.Active) ? _active.Tabs.Active : tabs.MaxBy(t => t.LastActiveUtc)!;
+        name ??= TextPrompt.Ask(this, "New workspace", "Name:", _session.UniqueName(PathUtil.ShortName(named.Location)),
             n => n.Length == 0 ? "Give it a name." : _session.NameTaken(n) ? "There's already a workspace with that name." : null);
         if (name is null)
             return;
-        var workspace = _session.Add(new Workspace(name, new PaneTabs(_left.CurrentPath), new PaneTabs(_right.CurrentPath))
+
+        // Save what's on screen into the tabs before moving them. Not SwitchWorkspace, which would
+        // save again afterwards, into whichever tabs had taken their place.
+        CaptureWorkspace();
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (_session.Current.SplitOff(name, tabs, home) is not { } workspace)
+            return;
+        _session.Current = _session.Add(workspace);
+        ShowWorkspace(workspace, focus: true);
+        ScheduleSessionSave();
+        int moved = workspace.Right.Count;
+        _active.ShowInfo($"Moved {(moved == 1 ? "1 tab" : $"{moved} tabs")} to the new workspace “{workspace.Name}”.");
+    }
+
+    /// <summary>Moves tabs from a pane to an existing workspace, staying in this one.</summary>
+    private void MoveToWorkspace(FilePane from, IReadOnlyList<TabState> tabs, Workspace target)
+    {
+        var taken = from.TakeTabs(tabs);
+        target.Receive(taken);
+        ScheduleSessionSave();
+        from.ShowInfo($"Moved {(taken.Count == 1 ? "1 tab" : $"{taken.Count} tabs")} to the workspace “{target.Name}”.");
+    }
+
+    private void ReopenWorkspace()
+    {
+        if (_session.ReopenDeleted() is not { } workspace)
         {
-            ActivePane = SideOf(_active),
-        });
+            _active.ShowInfo("There are no deleted workspaces to reopen.");
+            return;
+        }
         SwitchWorkspace(workspace);
+        _active.ShowInfo($"Reopened the workspace “{workspace.Name}”.");
     }
 
     private void RenameWorkspace()
@@ -731,15 +816,14 @@ internal sealed class MainForm : Form
             return "The only workspace stays.";
         }
         int tabs = workspace.Left.Count + workspace.Right.Count;
-        if (MessageBox.Show(this, $"Delete the workspace “{workspace.Name}” and its {tabs} tabs? The folders themselves aren't touched.",
+        if (MessageBox.Show(this, $"Delete the workspace “{workspace.Name}” and its {tabs} tabs? The folders themselves aren't touched, and you can reopen the workspace until you close Escapade.",
                 "Escapade", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK)
         {
             return "Kept it.";
         }
 
         bool wasCurrent = workspace == _session.Current;
-        if (!wasCurrent)
-            CaptureWorkspace();
+        CaptureWorkspace(); // the deleted one too, if it's on screen: it may be reopened
         _session.Remove(workspace);
         if (wasCurrent)
             ShowWorkspace(_session.Current, focus: true);
@@ -775,6 +859,7 @@ internal sealed class MainForm : Form
         Add($"Rename “{_session.Current.Name}”…", C.RenameWorkspace, RenameWorkspace);
         Add($"Delete “{_session.Current.Name}”…", C.DeleteWorkspace, () => DeleteWorkspace(_session.Current)).Enabled =
             _session.Workspaces.Count > 1;
+        Add("Reopen the deleted workspace", C.ReopenWorkspace, ReopenWorkspace).Enabled = _session.HasDeleted;
         items.Add(new ToolStripSeparator());
         Add("Open this git repo's workspace", C.RepoWorkspace, OpenRepoWorkspace);
 
@@ -843,9 +928,9 @@ internal sealed class MainForm : Form
 
         var name = query.Trim();
         if (name.Length > 0 && !_session.NameTaken(name))
-            items.Add(new PaletteItem($"Create the workspace “{name}”", "from the folders open now", null, [], [], _ => NewWorkspace(name)));
+            items.Add(new PaletteItem($"Create the workspace “{name}”", NewWorkspaceDetail(), null, [], [], _ => NewWorkspace(name)));
         else if (name.Length == 0)
-            items.Add(new PaletteItem("New workspace…", "from the folders open now", Shortcut(C.NewWorkspace), [], [], _ => NewWorkspace(null)));
+            items.Add(new PaletteItem("New workspace…", NewWorkspaceDetail(), Shortcut(C.NewWorkspace), [], [], _ => NewWorkspace(null)));
 
         return new PaletteResults(items, "Enter switches   ·   Shift+Del deletes   ·   type a new name to create one");
     }
@@ -1046,6 +1131,8 @@ internal sealed class MainForm : Form
         if (info.Id.StartsWith(C.SelectTabPrefix, StringComparison.Ordinal))
             return null; // nine "Go to tab N" rows would crowd the list; Ctrl+Tab covers it
         if (info.Id is C.SearchInEverything && EverythingClient.InstalledPath is null)
+            return null;
+        if (info.Id is C.ReopenWorkspace && !_session.HasDeleted)
             return null;
         if (info.Id is C.RenameWorkspace)
             return $"Rename the workspace “{_session.Current.Name}”…";
@@ -1540,11 +1627,11 @@ internal sealed class MainForm : Form
 
 
     // ------------------------------------------------------------------
-    // Copy / move between panes
+    // Copy / move between panes, or to any folder
     // ------------------------------------------------------------------
 
     /// <summary>F5 / F6: copy or move the source pane's selection into the folder shown in the other pane.</summary>
-    private async void OnTransferRequested(FilePane source, TransferKind kind)
+    private void OnTransferRequested(FilePane source, TransferKind kind)
     {
         var target = OtherPane(source);
         var sourceFolder = source.CurrentPath;
@@ -1574,12 +1661,131 @@ internal sealed class MainForm : Form
         if (paths.Count == 0)
             return;
 
-        var action = kind == TransferKind.Move ? FileAction.Move(paths, destination) : FileAction.Copy(paths, destination);
+        Transfer(source, paths, destination, kind);
+    }
+
+    /// <summary>Copies or moves files into a folder. Any problem is reported in <paramref name="pane"/>.</summary>
+    private async void Transfer(FilePane pane, IReadOnlyList<string> paths, string destination, TransferKind kind)
+    {
+        var plan = FileClipboard.Plan(paths, destination, cut: kind == TransferKind.Move);
+        if (plan.Action is not { } action)
+        {
+            if (plan.IsError)
+                pane.ShowError(plan.Message!);
+            else
+                pane.ShowInfo(plan.Message!);
+            return;
+        }
         var outcome = await FileActionRunner.DoAsync(action, Handle);
         if (IsDisposed)
             return;
-        source.Finish(action, outcome, kind == TransferKind.Move ? "Move" : "Copy");
+        pane.Finish(action, outcome, kind == TransferKind.Move ? "Move" : "Copy");
         ApplyOutcome(outcome); // selects what arrived in the destination
+        if (!outcome.DidSomething)
+            return;
+        _recentDestinations.RemoveAll(d => PathUtil.SameLocation(d, destination));
+        _recentDestinations.Insert(0, destination);
+        if (_recentDestinations.Count > RecentDestinationLimit)
+            _recentDestinations.RemoveAt(RecentDestinationLimit);
+    }
+
+    /// <summary>Asks for a folder in the palette, then copies or moves the selection there without leaving this one.</summary>
+    private void ShowTransferTo(TransferKind kind)
+    {
+        var pane = _active;
+        var paths = pane.GetCommandPaths();
+        if (paths.Count == 0)
+        {
+            pane.ShowInfo("Select something to copy or move first.");
+            return;
+        }
+        var from = pane.CurrentPath;
+        var what = paths.Count == 1 ? $"“{Path.GetFileName(paths[0])}”" : $"{paths.Count} items";
+        var verb = kind == TransferKind.Move ? "moves" : "copies";
+        ShowPalette(Results, "");
+
+        PaletteResults Results(string query)
+        {
+            var words = Fuzzy.Words(query);
+            var now = DateTime.UtcNow;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { from };
+            var found = new List<(double Score, int Order, PaletteItem Item)>();
+
+            foreach (var path in _recentDestinations)
+                Offer(path, null, "Recent destination", BookmarkBonus);
+            foreach (var (side, _, tab) in _session.Current.AllTabs())
+                Offer(tab.Location, null, $"Tab · {SideName(side)}", CurrentTabBonus);
+            foreach (var bookmark in _data.Bookmarks.Items)
+                Offer(bookmark.Path, bookmark.Name, "Bookmark", BookmarkBonus);
+            foreach (var (entry, _) in _data.History.Ranked(now))
+                Offer(entry.Path, null, null, 0);
+
+            var items = found
+                .OrderByDescending(f => words.Length > 0 ? f.Score : 0)
+                .ThenBy(f => f.Order)
+                .Take(PaletteLimit)
+                .Select(f => f.Item)
+                .ToList();
+            var typed = query.Trim();
+            if (LooksRooted(typed) && PathUtil.Normalize(typed) is { Length: > 0 } folder)
+                items.Insert(0, new PaletteItem(folder, null, null, [], [], _ => Send(folder)));
+            return new PaletteResults(items, $"Enter {verb} {what} there   ·   type a name or a full path");
+
+            void Offer(string path, string? name, string? hint, double bonus)
+            {
+                if (PathUtil.IsComputerRoot(path) || !seen.Add(path))
+                    return;
+                if (FolderItem(words, path, name, hint, null, _ => Send(path)) is { } match)
+                    found.Add((match.Score + bonus + FrecencyBoost(_data.History.Score(path, now)), found.Count, match.Item));
+            }
+        }
+
+        async void Send(string folder)
+        {
+            // Off the UI thread: a network drive can take its time. Windows would create a missing folder.
+            bool exists = await Task.Run(() => Directory.Exists(folder));
+            if (IsDisposed)
+                return;
+            if (exists)
+                Transfer(pane, paths, folder, kind);
+            else
+                pane.ShowError($"There's no folder {folder}.");
+        }
+    }
+
+    /// <summary>Puts paths on the clipboard as text.</summary>
+    private async void CopyPaths(FilePane pane, IReadOnlyList<string> paths, PathStyle style)
+    {
+        string? root = null;
+        if (style == PathStyle.RepoRelative)
+        {
+            try
+            {
+                root = await FindRepoRootAsync(pane.CurrentPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Same as not being in one.
+            }
+            if (IsDisposed)
+                return;
+            if (root is null)
+            {
+                pane.ShowInfo("This folder isn't in a git repository.");
+                return;
+            }
+        }
+        var text = PathCopy.Format(paths, style, root);
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch (ExternalException ex)
+        {
+            pane.ShowError($"Couldn't use the clipboard: {ex.Message}");
+            return;
+        }
+        pane.ShowInfo(paths.Count == 1 ? $"Copied {text}" : $"Copied {paths.Count} paths.");
     }
 
     /// <summary>Refreshes every pane showing an affected folder, selecting the outcome's items there.</summary>

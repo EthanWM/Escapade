@@ -42,7 +42,7 @@ internal static class FileClipboard
 
         // Copying or moving a folder into itself (or below itself) would recurse forever.
         if (sources.FirstOrDefault(s => PathUtil.IsSameOrInside(destination, s)) is { } outer)
-            return Error($"Can't paste “{PathUtil.GetNameInParent(outer)}” into itself.");
+            return Error($"Can't put “{PathUtil.GetNameInParent(outer)}” into itself.");
 
         if (cut)
         {
@@ -59,6 +59,25 @@ internal static class FileClipboard
 
         static PastePlan Error(string message) => new(null, message, true);
         static PastePlan Info(string message) => new(null, message, false);
+    }
+
+    /// <summary>
+    /// What dropping <paramref name="sources"/> on <paramref name="destination"/> does, by Explorer's
+    /// rules: Ctrl copies, Shift moves, and otherwise it's a move within a drive and a copy between
+    /// drives. True to move, false to copy, null if they can't go there.
+    /// </summary>
+    public static bool? DropMoves(IReadOnlyList<string> sources, string destination, bool ctrl, bool shift)
+    {
+        if (sources.Count == 0 || PathUtil.IsComputerRoot(destination)
+            || sources.Any(s => PathUtil.IsSameOrInside(destination, s)))
+        {
+            return null;
+        }
+        var root = Path.GetPathRoot(destination);
+        bool move = shift ? !ctrl : !ctrl && sources.All(s => PathUtil.SameLocation(Path.GetPathRoot(s), root));
+        if (move && sources.All(s => InFolder(s, destination)))
+            return null; // already there: a drag that ends where it began shouldn't do anything
+        return move;
     }
 
     private static bool InFolder(string path, string folder) =>

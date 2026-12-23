@@ -23,6 +23,21 @@ internal sealed class FileListView : ListView
         HeaderStyle = ColumnHeaderStyle.Clickable;
     }
 
+    /// <summary>The row a drag is over that would take the drop (a folder), or -1. Drawn highlighted.</summary>
+    [System.ComponentModel.Browsable(false)]
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    public int DropIndex
+    {
+        get;
+        set
+        {
+            if (field == value)
+                return;
+            field = value;
+            Invalidate();
+        }
+    } = -1;
+
     /// <summary>
     /// Whether the last context menu request came from the mouse. Keyboard requests (the Menu key,
     /// Shift+F10) arrive with lParam -1, so Shift+right-click can mean something different from
@@ -81,7 +96,7 @@ internal sealed class FileListView : ListView
         var g = e.Graphics;
         var bounds = e.Bounds;
         bool selected = item.Selected;
-        var back = selected ? (Focused ? Theme.SelectionBack : Theme.InactiveSelectionBack) : BackColor;
+        var back = e.ItemIndex == DropIndex ? Theme.DropTarget : selected ? (Focused ? Theme.SelectionBack : Theme.InactiveSelectionBack) : BackColor;
         using (var brush = new SolidBrush(back))
             g.FillRectangle(brush, bounds);
 

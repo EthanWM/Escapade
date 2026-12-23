@@ -81,7 +81,7 @@ public class FrecencyTests
         var frecency = new Frecency();
         frecency.Visit(@"C:\a", Now);
         frecency.Visit(@"c:\A", Now); // same folder, different case
-        Assert.Equal(1, frecency.Count);
+        Assert.Single(frecency.Ranked(Now)); // the parent gets credit, but only visited folders are ranked
         Assert.Equal(2 * 4, frecency.Score(@"C:\a", Now)); // rank 2, visited this hour
     }
 
@@ -126,7 +126,7 @@ public class FrecencyTests
         var frecency = new Frecency();
         frecency.Visit(@"C:\a", Now);
         Assert.True(frecency.Remove(@"C:\A"));
-        Assert.Equal(0, frecency.Count);
+        Assert.Empty(frecency.Ranked(Now));
         Assert.False(frecency.Remove(@"C:\a"));
     }
 

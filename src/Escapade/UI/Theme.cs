@@ -105,6 +105,12 @@ internal static class Theme
 
     public static Color FilterText => IsDark ? Color.FromArgb(255, 222, 186) : Color.Black;
 
+    /// <summary>Tabs picked with Ctrl or Shift+click.</summary>
+    public static Color SelectedTab => Blend(TabRow, Accent, 0.3);
+
+    /// <summary>The folder row that dragged files would drop into.</summary>
+    public static Color DropTarget => Blend(Content, Accent, 0.25);
+
     public static int GutterWidth => 6;
 
     public static Color Blend(Color a, Color b, double amount) => Color.FromArgb(

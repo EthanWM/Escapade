@@ -23,7 +23,7 @@ internal sealed class FilePane : UserControl
     private const int WatchQuietMs = 300;
     private const int WatchMaxDelayMs = 1500;
 
-    private static readonly string[] ColumnNames = ["Name", "Date modified", "Type", "Size"];
+    private static readonly string[] ColumnNames = ["Name", "Date modified", "Type", "Size", "Git"];
 
     private readonly Panel _activeStrip;
     private readonly Button _backButton;
@@ -38,6 +38,8 @@ internal sealed class FilePane : UserControl
     private readonly IconCache _icons;
     private readonly TabStrip _tabStrip;
     private readonly ContextMenuStrip _tabMenu;
+    private readonly ColumnHeader _gitColumn = new() { Text = "Git", Width = 80 }; // in the list only inside a repo
+    private readonly Label _branchLabel;
     private readonly System.Windows.Forms.Timer _watchTimer;
 
     private PaneTabs _tabs = new(PathUtil.ComputerRoot);
@@ -76,6 +78,12 @@ internal sealed class FilePane : UserControl
     private bool _editing;
     private bool _reloadAfterEdit;
 
+    private GitStatus? _git;              // the folder's, once git has answered
+    private CancellationTokenSource? _gitCts;
+
+    private static (FilePane From, IReadOnlyList<TabState> Tabs)? s_draggedTabs; // during a tab drag
+    private string[] _dragPaths = [];     // files being dragged over this pane
+
     private bool _pendingVisit;           // the current navigation counts as a visit once it lists cleanly
     private bool _messageIsInfo;          // _error holds a notice ("Undid: ...") rather than an error
     private Point _menuPoint;             // where the app's context menu last opened (screen)
@@ -93,10 +101,26 @@ internal sealed class FilePane : UserControl
         _tabStrip = new TabStrip { Dock = DockStyle.Fill, Margin = Padding.Empty };
         _tabStrip.TabClicked += index =>
         {
+            _tabs.ClearSelection();
+            UpdateTabStrip();
             SelectTab(index);
             FocusList(); // the strip never takes focus, so make this the active pane explicitly
         };
+        _tabStrip.TabToggled += index =>
+        {
+            _tabs.ToggleSelected(index);
+            UpdateTabStrip();
+            FocusList();
+        };
+        _tabStrip.TabRangeSelected += index =>
+        {
+            _tabs.SelectTo(index);
+            UpdateTabStrip();
+            FocusList();
+        };
         _tabStrip.CloseClicked += index => CloseTab(index);
+        _tabStrip.DragStarted += DragTabs;
+        _tabStrip.TabsDropped += DropTabs;
         _tabStrip.NewTabClicked += () =>
         {
             NewTab();
@@ -129,7 +153,7 @@ internal sealed class FilePane : UserControl
             Dock = DockStyle.Fill,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 4,
+            ColumnCount = 5,
             RowCount = 1,
             Margin = Padding.Empty,
             Padding = new Padding(2, 2, 2, 2),
@@ -142,7 +166,19 @@ internal sealed class FilePane : UserControl
         pathBar.Controls.Add(_backButton, 0, 0);
         pathBar.Controls.Add(_forwardButton, 1, 0);
         pathBar.Controls.Add(_upButton, 2, 0);
+        pathBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         pathBar.Controls.Add(_pathBox, 3, 0);
+        _branchLabel = new Label
+        {
+            AutoSize = true,
+            Anchor = AnchorStyles.Left,
+            Margin = new Padding(4, 0, 4, 0),
+            ForeColor = Theme.DimText,
+            UseMnemonic = false,
+            Visible = false,
+        };
+        _toolTip.SetToolTip(_branchLabel, "Git branch, with commits ahead of (↑) and behind (↓) its upstream");
+        pathBar.Controls.Add(_branchLabel, 4, 0);
 
         _menu = BuildContextMenu();
 
@@ -154,6 +190,7 @@ internal sealed class FilePane : UserControl
             SmallImageList = _icons.ImageList,
             LabelEdit = true, // edits only start via BeginRename; stray click-to-rename is cancelled
             ContextMenuStrip = _menu,
+            AllowDrop = true,
             BackColor = Theme.Content,
             ForeColor = Theme.Text,
         };
@@ -170,6 +207,11 @@ internal sealed class FilePane : UserControl
         _list.KeyPress += OnListKeyPress;
         _list.MouseDown += OnListMouseDown;
         _list.MouseDoubleClick += OnListMouseDoubleClick;
+        _list.ItemDrag += OnItemDrag;
+        _list.DragEnter += OnFilesDragEnter;
+        _list.DragOver += OnFilesDragOver;
+        _list.DragLeave += (_, _) => EndFilesDrag();
+        _list.DragDrop += OnFilesDrop;
         _list.ColumnClick += OnColumnClick;
         _list.BeforeLabelEdit += OnBeforeLabelEdit;
         _list.AfterLabelEdit += OnAfterLabelEdit;
@@ -255,8 +297,20 @@ internal sealed class FilePane : UserControl
     /// <summary>Tabs were added, closed, moved or switched, or the active tab went somewhere: worth saving.</summary>
     public event Action<FilePane>? TabsChanged;
 
-    /// <summary>The user asked to move a tab to the other pane (it has already been taken out of this one).</summary>
-    public event Action<FilePane, TabState>? TabMoveRequested;
+    /// <summary>The user asked to move tabs to the other pane (they've already been taken out of this one).</summary>
+    public event Action<FilePane, IReadOnlyList<TabState>>? TabMoveRequested;
+
+    /// <summary>The user asked to move some of this pane's tabs to another workspace. They're still in this pane.</summary>
+    public event Action<FilePane, IReadOnlyList<TabState>, Workspace>? MoveToWorkspaceRequested;
+
+    /// <summary>Files were dropped on this pane: the files, the folder they go in, and whether to copy or move.</summary>
+    public event Action<FilePane, IReadOnlyList<string>, string, TransferKind>? FilesDropped;
+
+    /// <summary>The user asked for paths as text on the clipboard.</summary>
+    public event Action<FilePane, IReadOnlyList<string>, PathStyle>? CopyPathRequested;
+
+    /// <summary>The user asked to move some of this pane's tabs to a new workspace. They're still in this pane.</summary>
+    public event Action<IReadOnlyList<TabState>>? NewWorkspaceRequested;
 
     /// <summary>The user asked to copy or move this pane's selection to the other pane.</summary>
     public event Action<FilePane, TransferKind>? TransferRequested;
@@ -277,6 +331,16 @@ internal sealed class FilePane : UserControl
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public Func<string, string?> Shortcut { get; set; } = _ => null;
+
+    /// <summary>Runs a command by id, on the active pane. Set by the main window.</summary>
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Action<string> RunCommand { get; set; } = _ => { };
+
+    /// <summary>The workspaces other than the current one, for the tab menu. Set by the main window.</summary>
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Func<IReadOnlyList<Workspace>> OtherWorkspaces { get; set; } = () => [];
 
     /// <summary>Re-reads <see cref="Shortcut"/> for the tooltips, after the keymap changes.</summary>
     public void RefreshShortcutHints()
@@ -463,6 +527,7 @@ internal sealed class FilePane : UserControl
     {
         EndRename();
         _tabs = tabs;
+        _tabs.ClearSelection(); // a selection doesn't outlast leaving the workspace
         ShowActiveTab(countVisit: false);
     }
 
@@ -559,6 +624,99 @@ internal sealed class FilePane : UserControl
         }
     }
 
+    /// <summary>Ctrl+W: the selected tabs, or else the active one.</summary>
+    public void CloseSelectedTabs()
+    {
+        if (_tabs.Selected is { Count: > 0 } selected)
+            CloseTabs(selected);
+        else
+            CloseTab();
+    }
+
+    private void CloseTabs(IReadOnlyList<TabState> tabs)
+    {
+        EndRename();
+        CaptureActiveTab();
+        var active = _tabs.Active;
+        bool all = tabs.Count == _tabs.Count;
+        for (int i = _tabs.Count - 1; i >= 0; i--)
+        {
+            // Something has to stay: the tab in use, if they were all to go.
+            if (tabs.Contains(_tabs.Tabs[i]) && !(all && _tabs.Tabs[i] == active))
+                _tabs.Close(i);
+        }
+        ShowAfterRemoval(active);
+        if (all)
+            ShowInfo("Kept one tab: a pane always has at least one.");
+    }
+
+    /// <summary>
+    /// Takes tabs out to go somewhere else, saving the active one's selection first. If that's all
+    /// of them, a tab at the home folder takes their place.
+    /// </summary>
+    public IReadOnlyList<TabState> TakeTabs(IReadOnlyCollection<TabState> tabs)
+    {
+        EndRename();
+        CaptureActiveTab();
+        var active = _tabs.Active;
+        var taken = _tabs.Extract(tabs, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        ShowAfterRemoval(active);
+        return taken;
+    }
+
+    private void ShowAfterRemoval(TabState previouslyActive)
+    {
+        if (_tabs.Active != previouslyActive)
+        {
+            ShowActiveTab(countVisit: false);
+            return;
+        }
+        UpdateTabStrip();
+        TabsChanged?.Invoke(this);
+    }
+
+    /// <summary>Starts dragging a tab, or the whole selection if it's part of it. Returns when it's dropped.</summary>
+    private void DragTabs(int index)
+    {
+        s_draggedTabs = (this, _tabs.IsSelected(index) ? _tabs.Selected : [_tabs.Tabs[index]]);
+        try
+        {
+            var data = new DataObject();
+            data.SetData(TabStrip.DragFormat, "tabs");
+            _tabStrip.DoDragDrop(data, DragDropEffects.Move);
+        }
+        finally
+        {
+            s_draggedTabs = null;
+        }
+    }
+
+    private void DropTabs(int index)
+    {
+        if (s_draggedTabs is not var (from, tabs))
+            return; // from another Escapade process
+        if (from == this)
+        {
+            _tabs.Reorder(tabs, index);
+            UpdateTabStrip();
+            TabsChanged?.Invoke(this);
+        }
+        else if (from.CanSpare(tabs))
+        {
+            AddTabs(from.TakeTabs(tabs), index);
+        }
+        else
+        {
+            ShowInfo(NoSpareTabs);
+            return;
+        }
+        FocusList();
+    }
+
+    private const string NoSpareTabs = "A pane always has at least one tab, so they can't all move.";
+
+    private bool CanSpare(IReadOnlyList<TabState> tabs) => tabs.Count < _tabs.Count;
+
     private void CloseOtherTabs(int keepIndex)
     {
         var keep = _tabs.Tabs[keepIndex];
@@ -595,27 +753,27 @@ internal sealed class FilePane : UserControl
         ShowActiveTab(countVisit: false);
     }
 
-    /// <summary>Takes the active tab out and hands it to the main window for the other pane.</summary>
-    public void MoveActiveTabToOther()
+    /// <summary>Takes the selected tabs, or else the active one, out and hands them to the main window for the other pane.</summary>
+    public void MoveSelectedTabsToOther() =>
+        MoveTabsToOther(_tabs.Selected is { Count: > 0 } selected ? selected : [_tabs.Active]);
+
+    private void MoveTabsToOther(IReadOnlyList<TabState> tabs)
     {
-        if (_tabs.Count <= 1)
-        {
-            ShowInfo("That's the only tab in this pane, so it stays.");
-            return;
-        }
-        EndRename();
-        CaptureActiveTab();
-        var tab = _tabs.Remove(_tabs.ActiveIndex)!;
-        ShowActiveTab(countVisit: false);
-        TabMoveRequested?.Invoke(this, tab);
+        if (CanSpare(tabs))
+            TabMoveRequested?.Invoke(this, TakeTabs(tabs));
+        else
+            ShowInfo(NoSpareTabs);
     }
 
-    /// <summary>Adds an existing tab (moved from the other pane) and shows it.</summary>
-    public void AddTab(TabState tab)
+    /// <summary>Adds existing tabs (moved from the other pane), after the active one by default, and shows the last used.</summary>
+    public void AddTabs(IReadOnlyList<TabState> tabs, int? index = null)
     {
+        if (tabs.Count == 0)
+            return;
         EndRename();
         CaptureActiveTab();
-        _tabs.Add(tab);
+        _tabs.InsertRange(index ?? _tabs.ActiveIndex + 1, tabs);
+        _tabs.ActiveIndex = _tabs.IndexOf(tabs.MaxBy(t => t.LastActiveUtc)!);
         ShowActiveTab(countVisit: false);
     }
 
@@ -628,7 +786,7 @@ internal sealed class FilePane : UserControl
 
     private void UpdateTabStrip() =>
         _tabStrip.SetTabs(
-            _tabs.Tabs.Select(t => (PathUtil.ShortName(t.Location), PathUtil.ToDisplay(t.Location))).ToList(),
+            _tabs.Tabs.Select((t, i) => (PathUtil.ShortName(t.Location), PathUtil.ToDisplay(t.Location), _tabs.IsSelected(i))).ToList(),
             _tabs.ActiveIndex);
 
     private void ShowTabMenu(int index, Point location)
@@ -639,13 +797,38 @@ internal sealed class FilePane : UserControl
 
         if (index >= 0)
         {
-            Add("Close tab", CommandCatalog.CloseTab, () => CloseTab(index)).Enabled = _tabs.Count > 1;
-            Add("Close other tabs", null, () => CloseOtherTabs(index)).Enabled = _tabs.Count > 1;
-            Add("Move to the other pane", CommandCatalog.MoveTabToOther, () =>
+            // The menu is for the selection if it was opened on it, or else for just the one tab.
+            if (!_tabs.IsSelected(index))
             {
-                SelectTab(index);
-                MoveActiveTabToOther();
-            }).Enabled = _tabs.Count > 1;
+                _tabs.ClearSelection();
+                UpdateTabStrip();
+            }
+            var chosen = _tabs.Selected is { Count: > 0 } selected ? selected : [_tabs.Tabs[index]];
+            var others = _tabs.Tabs.Except(chosen).ToList();
+
+            bool several = chosen.Count > 1;
+            Add(several ? $"Close {chosen.Count} tabs" : "Close tab", CommandCatalog.CloseTab, () => CloseTabs(chosen)).Enabled = _tabs.Count > 1;
+            if (several)
+                Add("Close other tabs", null, () => CloseTabs(others)).Enabled = others.Count > 0;
+            else
+                Add("Close other tabs", null, () => CloseOtherTabs(index)).Enabled = others.Count > 0;
+            Add(several ? $"Move {chosen.Count} tabs to the other pane" : "Move to the other pane", CommandCatalog.MoveTabToOther,
+                () => MoveTabsToOther(chosen)).Enabled = CanSpare(chosen);
+            _tabMenu.Items.Add(new ToolStripSeparator());
+            if (OtherWorkspaces() is { Count: > 0 } workspaces)
+            {
+                var into = new ToolStripMenuItem(several ? $"Move {chosen.Count} tabs to workspace" : "Move to workspace");
+                foreach (var workspace in workspaces)
+                {
+                    var item = new ToolStripMenuItem(workspace.Name.Replace("&", "&&"));
+                    item.Click += (_, _) => MoveToWorkspaceRequested?.Invoke(this, chosen, workspace);
+                    into.DropDownItems.Add(item);
+                }
+                _tabMenu.Items.Add(into);
+            }
+            Add(several ? $"Move {chosen.Count} tabs to a new workspace…" : "Move to a new workspace…", null,
+                () => NewWorkspaceRequested?.Invoke(chosen));
+            Add("Move other tabs to a new workspace…", null, () => NewWorkspaceRequested?.Invoke(others)).Enabled = others.Count > 0;
             _tabMenu.Items.Add(new ToolStripSeparator());
         }
         Add("New tab", CommandCatalog.NewTab, () =>
@@ -675,6 +858,8 @@ internal sealed class FilePane : UserControl
     private void LoadLocation(string location, string? selectName, bool countVisit = false, TabState? restore = null)
     {
         StopWatcher();
+        _gitCts?.Cancel();
+        _git = null; // the column and branch stay up until git answers, so they don't blink between folders
         bool changed = !PathUtil.SameLocation(_location, location);
         _location = location;
         _pendingVisit = countVisit && !PathUtil.IsComputerRoot(location);
@@ -810,6 +995,7 @@ internal sealed class FilePane : UserControl
         {
             StartWatcher();
             RaiseVisit();
+            RefreshGit();
             if (TakeRestoreSelection() is { } restored)
             {
                 RebuildView(preserveScroll: true, restored);
@@ -819,6 +1005,49 @@ internal sealed class FilePane : UserControl
 
         RebuildView(preserveScroll: true);
     }
+
+    /// <summary>
+    /// Asks git, in the background, about the folder shown. Runs after each listing and when the
+    /// window is returned to, as changes deeper down don't reach this folder's watcher.
+    /// </summary>
+    public async void RefreshGit()
+    {
+        _gitCts?.Cancel();
+        _gitCts?.Dispose();
+        var cts = _gitCts = new CancellationTokenSource();
+        GitStatus? status;
+        try
+        {
+            status = await GitRunner.StatusAsync(_location, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            status = null;
+        }
+        if (IsDisposed || cts != _gitCts || cts.IsCancellationRequested)
+            return; // moved on meanwhile
+
+        _git = status;
+        _branchLabel.Text = status is null ? "" : $"⎇ {status.BranchText}";
+        _branchLabel.Visible = status is not null;
+        bool shown = _list.Columns.Contains(_gitColumn);
+        if (status is not null && !shown)
+            _list.Columns.Add(_gitColumn);
+        else if (status is null && shown)
+            _list.Columns.Remove(_gitColumn);
+        _list.Invalidate();
+    }
+
+    private static string GitText(GitState state) => state switch
+    {
+        GitState.Conflicted => "Conflict",
+        GitState.None => "",
+        _ => state.ToString(),
+    };
 
     private void RaiseVisit()
     {
@@ -864,6 +1093,7 @@ internal sealed class FilePane : UserControl
         RebuildView(preserveScroll: selection is null, selection);
         if (_watcher is null && error is null)
             StartWatcher(); // this reload may have superseded a navigation load before it could start one
+        RefreshGit();
         after?.Invoke();
     }
 
@@ -1142,6 +1372,8 @@ internal sealed class FilePane : UserControl
 
     private void OnColumnClick(object? sender, ColumnClickEventArgs e)
     {
+        if (e.Column >= _gitColumn.Index && _gitColumn.Index >= 0)
+            return; // not sortable: it arrives after the listing, and rows jumping about would be worse
         var column = (SortColumn)e.Column;
         bool descending = _comparer.Column == column && !_comparer.Descending;
         _comparer = new EntryComparer(column, descending);
@@ -1180,7 +1412,7 @@ internal sealed class FilePane : UserControl
         if ((uint)e.ItemIndex >= (uint)_view.Count)
         {
             // Should not happen, but the control requires an item for every index it asks for.
-            e.Item = new ListViewItem(["", "", "", ""]);
+            e.Item = new ListViewItem(["", "", "", "", ""]);
             return;
         }
 
@@ -1189,8 +1421,12 @@ internal sealed class FilePane : UserControl
         item.SubItems.Add(Format.Date(entry));
         item.SubItems.Add(entry.TypeName);
         item.SubItems.Add(Format.Size(entry));
-        if (entry.IsHidden)
+        var git = _git?.StateOf(entry.Name) ?? GitState.None;
+        item.SubItems.Add(GitText(git));
+        if (entry.IsHidden || git == GitState.Ignored)
             item.ForeColor = Theme.DimText;
+        if (e.ItemIndex == _list.DropIndex)
+            item.BackColor = Theme.DropTarget;
         e.Item = item;
     }
 
@@ -1280,6 +1516,93 @@ internal sealed class FilePane : UserControl
         }
     }
 
+    // ------------------------------------------------------------------
+    // Dragging files: out of the list, and in from the other pane or other apps
+    // ------------------------------------------------------------------
+
+    private void OnItemDrag(object? sender, ItemDragEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left || _editing || GetCommandPaths() is not { Count: > 0 } paths)
+            return;
+        var list = new System.Collections.Specialized.StringCollection();
+        list.AddRange([.. paths]);
+        var data = new DataObject();
+        data.SetFileDropList(list);
+        // Whoever takes the files does the copying or moving, so there's nothing to do afterwards.
+        _list.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link);
+    }
+
+    private void OnFilesDragEnter(object? sender, DragEventArgs e)
+    {
+        _dragPaths = e.Data?.GetData(DataFormats.FileDrop) as string[] ?? [];
+        OnFilesDragOver(sender, e);
+    }
+
+    private void OnFilesDragOver(object? sender, DragEventArgs e)
+    {
+        var (_, kind, row) = DropAt(e);
+        e.Effect = kind switch
+        {
+            TransferKind.Copy => DragDropEffects.Copy,
+            TransferKind.Move => DragDropEffects.Move,
+            _ => DragDropEffects.None,
+        };
+        _list.DropIndex = row;
+    }
+
+    private void OnFilesDrop(object? sender, DragEventArgs e)
+    {
+        var (folder, kind, _) = DropAt(e);
+        var paths = _dragPaths;
+        EndFilesDrag();
+        // We move the files ourselves. Reporting a move would have some apps delete the originals too.
+        e.Effect = kind == TransferKind.Copy ? DragDropEffects.Copy : DragDropEffects.None;
+        if (kind is not { } transfer)
+            return;
+        // Afterwards, so the app they came from isn't stuck waiting while Windows copies.
+        BeginInvoke(() =>
+        {
+            FindForm()?.Activate();
+            FocusList();
+            FilesDropped?.Invoke(this, paths, folder, transfer);
+        });
+    }
+
+    private void EndFilesDrag()
+    {
+        _dragPaths = [];
+        _list.DropIndex = -1;
+    }
+
+    /// <summary>
+    /// Where a drop would go: the folder row under the pointer (Row is its index), or the folder
+    /// shown (Row is -1). Kind is null if the files can't go there.
+    /// </summary>
+    private (string Folder, TransferKind? Kind, int Row) DropAt(DragEventArgs e)
+    {
+        const int ShiftKey = 4, CtrlKey = 8;
+        bool ctrl = (e.KeyState & CtrlKey) != 0, shift = (e.KeyState & ShiftKey) != 0;
+
+        if (_list.HitTest(_list.PointToClient(new Point(e.X, e.Y))).Item is { Index: var index }
+            && EntryAt(_view, index) is { IsContainer: true } entry)
+        {
+            var into = PathUtil.Combine(_location, entry);
+            if (Kind(into) is { } kind)
+                return (into, kind, index);
+        }
+        return (_location, Kind(_location), -1);
+
+        TransferKind? Kind(string folder)
+        {
+            if (FileClipboard.DropMoves(_dragPaths, folder, ctrl, shift) is not { } move)
+                return null;
+            // Some apps only offer a copy.
+            if (move && (e.AllowedEffect & DragDropEffects.Move) != 0)
+                return TransferKind.Move;
+            return (e.AllowedEffect & DragDropEffects.Copy) != 0 ? TransferKind.Copy : null;
+        }
+    }
+
     private void OnListMouseDoubleClick(object? sender, MouseEventArgs e)
     {
         if (e.Button == MouseButtons.Left && _list.HitTest(e.Location).Item is not null)
@@ -1317,6 +1640,7 @@ internal sealed class FilePane : UserControl
         var commandItems = new List<(ToolStripMenuItem Item, string Command)>();
         var open = Add("Open", null, OpenSelection);
         open.ShortcutKeyDisplayString = "Enter";
+        var openInNewTab = Add("Open in new tab", CommandCatalog.OpenInNewTab, OpenFocusedInNewTab);
         menu.Items.Add(new ToolStripSeparator());
         string? pasteInto = null;
         var cutItem = Add("Cut", CommandCatalog.Cut, () => CopyToClipboard(cut: true));
@@ -1325,7 +1649,15 @@ internal sealed class FilePane : UserControl
         menu.Items.Add(new ToolStripSeparator());
         var copy = Add("Copy to other pane", CommandCatalog.CopyToOther, () => RequestTransfer(TransferKind.Copy));
         var move = Add("Move to other pane", CommandCatalog.MoveToOther, () => RequestTransfer(TransferKind.Move));
+        var copyTo = Add("Copy to a folder…", CommandCatalog.CopyToFolder, () => RunCommand(CommandCatalog.CopyToFolder));
+        var moveTo = Add("Move to a folder…", CommandCatalog.MoveToFolder, () => RunCommand(CommandCatalog.MoveToFolder));
         menu.Items.Add(new ToolStripSeparator());
+        var copyPath = new ToolStripMenuItem("Copy path");
+        AddPathStyle("Full path", CommandCatalog.CopyPath, PathStyle.Full);
+        AddPathStyle("Relative to the git repo", CommandCatalog.CopyPathRelative, PathStyle.RepoRelative);
+        AddPathStyle("With forward slashes", CommandCatalog.CopyPathForwardSlashes, PathStyle.ForwardSlashes);
+        AddPathStyle("In quotes", CommandCatalog.CopyPathQuoted, PathStyle.Quoted);
+        menu.Items.Add(copyPath);
         var rename = Add("Rename", CommandCatalog.Rename, BeginRename);
         var delete = Add("Delete", CommandCatalog.Delete, () => DeleteSelection(permanent: false));
         menu.Items.Add(new ToolStripSeparator());
@@ -1366,13 +1698,24 @@ internal sealed class FilePane : UserControl
             bool inFolder = !PathUtil.IsComputerRoot(_location);
             int targets = CommandTargets().Count;
             open.Enabled = FocusedEntry() is not null;
-            copy.Enabled = move.Enabled = delete.Enabled = cutItem.Enabled = copyItem.Enabled = inFolder && targets > 0;
+            // Not on empty space: focus may still be on a folder from earlier, which isn't what was clicked.
+            openInNewTab.Enabled = !_menuOnBackground && FocusedEntry() is { IsContainer: true };
+            copy.Enabled = move.Enabled = copyTo.Enabled = moveTo.Enabled = delete.Enabled = cutItem.Enabled = copyItem.Enabled = inFolder && targets > 0;
             pasteInto = PasteTarget(_menuOnBackground ? [] : NativeMenuTargets());
             pasteItem.Enabled = pasteInto is not null && ShellClipboard.HasFiles();
             rename.Enabled = inFolder && FocusedEntry() is { Kind: not EntryKind.Drive };
             newFolder.Enabled = inFolder;
+            copyPath.Enabled = inFolder || (!_menuOnBackground && FocusedEntry() is not null);
         };
         return menu;
+
+        void AddPathStyle(string text, string command, PathStyle style)
+        {
+            var item = new ToolStripMenuItem(text);
+            item.Click += (_, _) => CopyPath(style, ofFolder: _menuOnBackground);
+            copyPath.DropDownItems.Add(item);
+            commandItems.Add((item, command));
+        }
 
         ToolStripMenuItem Add(string text, string? command, Action action)
         {
@@ -1498,6 +1841,16 @@ internal sealed class FilePane : UserControl
     /// <summary>Full paths of what a command should act on: the selection, or the focused item.</summary>
     public List<string> GetCommandPaths() =>
         CommandTargets().Select(e => PathUtil.Combine(_location, e)).ToList();
+
+    /// <summary>Puts the selection's paths on the clipboard as text, or the shown folder's if nothing's selected.</summary>
+    public void CopyPath(PathStyle style, bool ofFolder = false)
+    {
+        var paths = ofFolder ? [] : NativeMenuTargets();
+        if (paths.Count == 0 && !PathUtil.IsComputerRoot(_location))
+            paths = [_location];
+        if (paths.Count > 0)
+            CopyPathRequested?.Invoke(this, paths, style);
+    }
 
     /// <summary>F5 / F6: hands the selection to the main window, which knows the other pane.</summary>
     public void RequestTransfer(TransferKind kind) => TransferRequested?.Invoke(this, kind);
@@ -1927,6 +2280,11 @@ internal sealed class FilePane : UserControl
             _loadCts?.Cancel();
             _loadCts?.Dispose();
             StopWatcher();
+            _gitCts?.Cancel();
+            _gitCts?.Dispose();
+            _gitCts = null;
+            if (!_list.Columns.Contains(_gitColumn))
+                _gitColumn.Dispose();
             _watchTimer.Dispose();
             _menu.Dispose();
             _tabMenu.Dispose();
