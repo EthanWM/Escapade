@@ -5,7 +5,8 @@ using Escapade.Core;
 namespace Escapade.UI;
 
 /// <summary>
-/// A folder's directory tree as text, rebuilt as the depth and filter change, to copy or save.
+/// A folder's directory tree as text, to copy or save. Reads nothing until there's a filter, or Enter
+/// is pressed to go without one, as the folder may be huge. After that it follows the options.
 /// The options are remembered until Escapade closes.
 /// </summary>
 internal sealed class TreeWindow : Form
@@ -26,12 +27,14 @@ internal sealed class TreeWindow : Form
     private readonly CheckBox _gitignore;
     private readonly TextBox _tree;
     private readonly Label _status;
+    private readonly Button _build;
     private readonly Button _copy;
     private readonly Button _save;
     private readonly Font _mono;
     private readonly ToolTip _toolTip = new();
     private readonly System.Windows.Forms.Timer _pause = new() { Interval = TypingPauseMs };
     private CancellationTokenSource? _building;
+    private bool _started; // a filter has been typed, or the tree asked for without one
 
     public TreeWindow(string folder, Font font)
     {
@@ -59,6 +62,8 @@ internal sealed class TreeWindow : Form
             BackColor = Theme.Content,
             ForeColor = Theme.Text,
         };
+        _build = new Button { Text = "Build", AutoSize = true };
+        _toolTip.SetToolTip(_build, "Build the tree now (Enter), even without a filter");
         _files = Check("Files", s_files);
         _hidden = Check("Hidden items", s_hidden);
         _gitignore = Check("Skip what .gitignore does", s_gitignore);
@@ -69,8 +74,8 @@ internal sealed class TreeWindow : Form
             + "Matches below the chosen depth aren't found.");
 
         var options = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(8, 8, 8, 4) };
-        options.Controls.AddRange([Caption("Depth"), _depth, Caption("Filter"), _filter]);
-        options.SetFlowBreak(_filter, true);
+        options.Controls.AddRange([Caption("Depth"), _depth, Caption("Filter"), _filter, _build]);
+        options.SetFlowBreak(_build, true);
         options.Controls.AddRange([_files, _hidden, _gitignore]);
 
         _tree = new TextBox
@@ -103,11 +108,21 @@ internal sealed class TreeWindow : Form
         Controls.Add(options);
 
         _pause.Tick += (_, _) => Rebuild();
-        _filter.TextChanged += (_, _) => RebuildSoon();
+        _filter.TextChanged += (_, _) =>
+        {
+            if (string.IsNullOrWhiteSpace(_filter.Text))
+            {
+                Wait();
+                return;
+            }
+            _started = true;
+            RebuildSoon();
+        };
         _depth.ValueChanged += (_, _) => RebuildSoon();
-        _files.CheckedChanged += (_, _) => Rebuild();
-        _hidden.CheckedChanged += (_, _) => Rebuild();
-        _gitignore.CheckedChanged += (_, _) => Rebuild();
+        _files.CheckedChanged += (_, _) => RebuildSoon();
+        _hidden.CheckedChanged += (_, _) => RebuildSoon();
+        _gitignore.CheckedChanged += (_, _) => RebuildSoon();
+        _build.Click += (_, _) => Rebuild();
         _copy.Click += (_, _) => CopyTree();
         _save.Click += (_, _) => SaveTree();
     }
@@ -126,7 +141,8 @@ internal sealed class TreeWindow : Form
     {
         base.OnShown(e);
         _filter.Focus();
-        Rebuild();
+        _filter.SelectAll(); // last time's filter: Enter uses it again, typing replaces it
+        Wait();
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -136,17 +152,38 @@ internal sealed class TreeWindow : Form
             Close();
             return true;
         }
+        if (keyData == Keys.Enter && (_filter.Focused || _depth.ContainsFocus))
+        {
+            Rebuild();
+            return true;
+        }
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
+    /// <summary>Stops, and shows nothing until there's a filter or the tree is asked for.</summary>
+    private void Wait()
+    {
+        _started = false;
+        _pause.Stop();
+        _building?.Cancel();
+        _building = null;
+        _tree.Text = "";
+        _copy.Enabled = _save.Enabled = false;
+        _status.Text = _filter.TextLength > 0 ? "Press Enter to use this filter, or type another." : "Type a filter, or press Enter to show everything.";
+    }
+
+    /// <summary>Rebuilds once the options stop changing, if the tree has been started.</summary>
     private void RebuildSoon()
     {
+        if (!_started)
+            return;
         _pause.Stop();
         _pause.Start();
     }
 
     private async void Rebuild()
     {
+        _started = true;
         _pause.Stop();
         (s_depth, s_filter, s_files, s_hidden, s_gitignore) =
             (_depth.Value, _filter.Text, _files.Checked, _hidden.Checked, _gitignore.Checked);
