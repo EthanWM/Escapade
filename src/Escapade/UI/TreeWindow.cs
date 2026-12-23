@@ -70,6 +70,7 @@ internal sealed class TreeWindow : Form
         _toolTip.SetToolTip(_depth, "How many levels to show. 0 shows all of them.");
         _toolTip.SetToolTip(_filter,
             "What to look for: a pattern like *.cs, or part of a name.\n"
+            + "Use slashes for folders: src/*.cs, or src/**/*.cs at any depth below src.\n"
             + "!name leaves something out, and folders left out aren't searched.\n"
             + "Matches below the chosen depth aren't found.");
 

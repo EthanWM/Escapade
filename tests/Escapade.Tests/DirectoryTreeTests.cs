@@ -53,6 +53,26 @@ public sealed class DirectoryTreeTests : IDisposable
     public void A_matching_folder_keeps_its_contents() =>
         Assert.Equal(["└── tests/", "    └── data/", "        └── x.json"], Lines(filter: "test"));
 
+    [Theory]
+    [InlineData("*Web*/*.pdf", true)]
+    [InlineData(@"help\**\*.pdf", true)]
+    [InlineData("Documents/**/*.pdf", true)]
+    [InlineData("WebContent/**/*.pdf", true)] // ** can be no folders at all
+    [InlineData("/Help/**", true)]
+    [InlineData("Help/*.pdf", false)]         // not directly in it
+    [InlineData("/WebContent/*.pdf", false)]  // not at the top
+    [InlineData("Web/*.pdf", false)]          // whole names, once there's a slash
+    [InlineData("*Web*/", false)]             // the folder itself, not the file
+    public void Slashes_match_folder_by_folder(string filter, bool found) =>
+        Assert.Equal(found, new TreeFilter(filter).Finds("Documents/Help/boxinstaller/WebContent/Manual.pdf"));
+
+    [Fact]
+    public void Paths_work_for_finding_and_leaving_out()
+    {
+        Assert.Equal(["└── src/", "    └── ui/", "        └── form.cs"], Lines(filter: "u*/*.cs"));
+        Assert.Equal(["└── src/", "    └── app.cs"], Lines(filter: "*.cs !src/ui"));
+    }
+
     [Fact]
     public void Exclusions_match_whole_names() =>
         Assert.Equal(["├── cabin/", "├── src/", "│   └── ui/", "└── tests/", "    └── data/"], Lines(files: false, filter: "!bin"));

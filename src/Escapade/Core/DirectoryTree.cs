@@ -4,33 +4,72 @@ using System.Text;
 namespace Escapade.Core;
 
 /// <summary>
-/// Which items a tree includes, from text like <c>*.cs *.md !bin !*.g.cs</c>. Plain terms say what to
-/// look for: a wildcard pattern for the whole name, or else any part of it. Terms starting with !
-/// leave out what they name, and folders left out aren't looked into. Case doesn't matter.
+/// Which items a tree includes, from text like <c>*.cs src/**/*.md !bin !*.g.cs</c>. Plain terms say what
+/// to look for: a wildcard pattern for the whole name, or else any part of it. Terms starting with !
+/// leave out what they name, and folders left out aren't looked into. A term with a slash is matched
+/// against the end of the path, folder by folder: ** is any number of folders, and a slash at the start
+/// means directly in the tree's top folder. Case doesn't matter.
 /// </summary>
 public sealed class TreeFilter
 {
-    private readonly List<string> _find = [];
-    private readonly List<string> _exclude = [];
+    private readonly List<string[]> _find = [];
+    private readonly List<string[]> _exclude = [];
 
     public TreeFilter(string text = "")
     {
         foreach (var term in text.Split([' ', ',', ';', '\t'], StringSplitOptions.RemoveEmptyEntries))
         {
-            if (!term.StartsWith('!'))
-                _find.Add(HasWildcard(term) ? term : $"*{term}*");
-            else if (term.Length > 1)
-                _exclude.Add(term[1..].TrimEnd('/', '\\')); // exact, or "!bin" would drop "cabinet" too
+            bool exclude = term.StartsWith('!');
+            var pattern = (exclude ? term[1..] : term).Replace('\\', '/').TrimEnd('/');
+            if (pattern.Length == 0)
+                continue;
+            // Exclusions are exact, or "!bin" would drop "cabinet" too.
+            if (!exclude && pattern.AsSpan().IndexOfAny('*', '?', '/') < 0)
+                pattern = $"*{pattern}*";
+            // An empty first part is a slash at the start.
+            var parts = pattern.Split('/').Where((part, i) => i == 0 || part.Length > 0).ToArray();
+            (exclude ? _exclude : _find).Add(parts);
         }
     }
 
     public bool IsSearching => _find.Count > 0;
 
-    public bool Finds(string name) => _find.Any(p => FileSystemName.MatchesSimpleExpression(p, name));
+    /// <param name="path">From the tree's top folder, starting with its name: "Documents/Help/a.pdf".</param>
+    public bool Finds(string path) => Matches(_find, path);
 
-    public bool Excludes(string name) => _exclude.Any(p => FileSystemName.MatchesSimpleExpression(p, name));
+    public bool Excludes(string path) => Matches(_exclude, path);
 
-    private static bool HasWildcard(string term) => term.AsSpan().ContainsAny('*', '?');
+    private static bool Matches(List<string[]> patterns, string path)
+    {
+        if (patterns.Count == 0)
+            return false;
+        var names = path.Split('/');
+        foreach (var pattern in patterns)
+        {
+            if (pattern[0].Length == 0)
+            {
+                if (Match(pattern.AsSpan(1), names.AsSpan(1)))
+                    return true;
+                continue;
+            }
+            for (int start = 0; start < names.Length; start++)
+            {
+                if (Match(pattern, names.AsSpan(start)))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>Whether the pattern's parts cover all of the names.</summary>
+    private static bool Match(ReadOnlySpan<string> pattern, ReadOnlySpan<string> names)
+    {
+        if (pattern.IsEmpty)
+            return names.IsEmpty;
+        if (pattern[0] == "**")
+            return Match(pattern[1..], names) || (!names.IsEmpty && Match(pattern, names[1..]));
+        return !names.IsEmpty && FileSystemName.MatchesSimpleExpression(pattern[0], names[0]) && Match(pattern[1..], names[1..]);
+    }
 }
 
 /// <param name="Depth">How many levels to show below the folder; 0 for all.</param>
@@ -47,7 +86,7 @@ public static class DirectoryTree
 
     private sealed record Node(string Name, bool IsFolder, List<Node> Children, string? Note = null);
 
-    private sealed class Scan(TreeOptions options, CancellationToken token)
+    private sealed class Scan(string top, TreeOptions options, CancellationToken token)
     {
         private int _items;
         public bool Truncated { get; private set; }
@@ -73,10 +112,10 @@ public static class DirectoryTree
                 if (Truncated)
                     break;
                 var path = relative + entry.Name;
-                if ((!options.Hidden && entry.IsHidden) || options.Filter.Excludes(entry.Name) || options.Ignored?.Contains(path) == true)
+                if ((!options.Hidden && entry.IsHidden) || options.Filter.Excludes(top + path) || options.Ignored?.Contains(path) == true)
                     continue;
 
-                bool found = !finding || options.Filter.Finds(entry.Name);
+                bool found = !finding || options.Filter.Finds(top + path);
                 if (!entry.IsContainer)
                 {
                     if (options.Files && found)
@@ -117,9 +156,10 @@ public static class DirectoryTree
     /// <summary>Reads the disk, so call it off the UI thread.</summary>
     public static TreeResult Build(string folder, TreeOptions options, CancellationToken token = default)
     {
-        var scan = new Scan(options, token);
+        var top = PathUtil.GetNameInParent(folder).TrimEnd('\\') + "/";
+        var scan = new Scan(top, options, token);
         var (nodes, note) = scan.Read(folder, "", 1, options.Filter.IsSearching);
-        var text = new StringBuilder(PathUtil.GetNameInParent(folder).TrimEnd('\\')).Append('/');
+        var text = new StringBuilder(top);
         if (note is not null)
             text.Append($"  ({note})");
         int folders = 0, files = 0;
