@@ -10,7 +10,7 @@ internal static class ShellLauncher
     /// <summary>
     /// Opens a file with its default handler via ShellExecuteEx. With ErrorDialog on, the shell
     /// shows its own UI, including "How do you want to open this file?" for unassociated types.
-    /// Returns an error message, or null on success or user cancel.
+    /// Also opens web addresses, in the browser. Returns an error message, or null on success or user cancel.
     /// </summary>
     public static string? Open(string path, IWin32Window? owner)
     {
@@ -19,7 +19,7 @@ internal static class ShellLauncher
             var info = new ProcessStartInfo(path)
             {
                 UseShellExecute = true,
-                WorkingDirectory = Path.GetDirectoryName(path) ?? "",
+                WorkingDirectory = path.StartsWith("https://", StringComparison.Ordinal) ? "" : Path.GetDirectoryName(path) ?? "",
                 ErrorDialog = owner is not null,
                 ErrorDialogParentHandle = owner?.Handle ?? 0,
             };

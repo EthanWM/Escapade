@@ -13,6 +13,39 @@ public enum GitState
     Conflicted,
 }
 
+/// <summary>One changed file, as <c>git status</c> lists it.</summary>
+/// <param name="Path">From the repo root, with forward slashes. Ends with one if it's a folder (a repo inside this one).</param>
+/// <param name="OldPath">Where it was, if it was renamed.</param>
+/// <param name="Index">Git's letter for what's staged, or a space.</param>
+/// <param name="WorkTree">Git's letter for what isn't staged yet, or a space.</param>
+public sealed record GitChange(string Path, string? OldPath, char Index, char WorkTree)
+{
+    public GitState State => (Index, WorkTree) switch
+    {
+        ('!', _) => GitState.Ignored,
+        ('?', _) => GitState.Untracked,
+        ('U', _) or (_, 'U') or ('A', 'A') or ('D', 'D') => GitState.Conflicted,
+        ('A', _) => GitState.Added,
+        _ => GitState.Modified,
+    };
+
+    /// <summary>"Modified, staged"</summary>
+    public string Description
+    {
+        get
+        {
+            if (State is GitState.Conflicted)
+                return "Conflict";
+            if (State is GitState.Untracked or GitState.Ignored)
+                return State.ToString();
+            var what = OldPath is not null ? "Renamed"
+                : Index == 'D' || WorkTree == 'D' ? "Deleted"
+                : State.ToString();
+            return Index == ' ' ? what : WorkTree == ' ' ? $"{what}, staged" : $"{what}, partly staged";
+        }
+    }
+}
+
 /// <summary>What git says about one folder's items, and the branch. Parsed from <c>git status</c>.</summary>
 public sealed partial class GitStatus
 {
@@ -26,6 +59,9 @@ public sealed partial class GitStatus
 
     /// <summary>"main ↑1 ↓2"</summary>
     public string BranchText => Branch + (Ahead > 0 ? $" ↑{Ahead}" : "") + (Behind > 0 ? $" ↓{Behind}" : "");
+
+    /// <summary>The folder is itself inside something ignored, so everything in it is.</summary>
+    public bool FolderIgnored => _whole == GitState.Ignored;
 
     public GitState StateOf(string name) => _states.TryGetValue(name, out var state) ? state : _whole;
 
@@ -41,33 +77,37 @@ public sealed partial class GitStatus
         if (prefix.Length > 0)
             prefix += "/";
 
+        foreach (var field in output.Split('\0'))
+        {
+            if (field.StartsWith("## ", StringComparison.Ordinal))
+            {
+                status.ReadBranch(field[3..]);
+                break;
+            }
+        }
+        foreach (var change in ParseChanges(output))
+            status.Add(change.Path, change.State, prefix);
+        return status;
+    }
+
+    /// <summary>Every item in the output of <c>git status --porcelain=v1 -z</c>, in git's order.</summary>
+    public static List<GitChange> ParseChanges(string output)
+    {
+        var changes = new List<GitChange>();
         var fields = output.Split('\0');
         for (int i = 0; i < fields.Length; i++)
         {
             var field = fields[i];
-            if (field.StartsWith("## ", StringComparison.Ordinal))
-            {
-                status.ReadBranch(field[3..]);
-                continue;
-            }
-            if (field.Length < 4)
+            if (field.Length < 4 || field.StartsWith("## ", StringComparison.Ordinal))
                 continue;
             char x = field[0], y = field[1];
-            if (x is 'R' or 'C' || y is 'R' or 'C')
-                i++; // the next field is the old name
-            status.Add(field[3..], StateFor(x, y), prefix);
+            string? old = null;
+            if ((x is 'R' or 'C' || y is 'R' or 'C') && i + 1 < fields.Length)
+                old = fields[++i]; // the next field is the old name
+            changes.Add(new GitChange(field[3..], old, x, y));
         }
-        return status;
+        return changes;
     }
-
-    private static GitState StateFor(char x, char y) => (x, y) switch
-    {
-        ('!', _) => GitState.Ignored,
-        ('?', _) => GitState.Untracked,
-        ('U', _) or (_, 'U') or ('A', 'A') or ('D', 'D') => GitState.Conflicted,
-        ('A', _) => GitState.Added,
-        _ => GitState.Modified,
-    };
 
     private void Add(string path, GitState state, string prefix)
     {

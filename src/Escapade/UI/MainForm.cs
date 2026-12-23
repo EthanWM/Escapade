@@ -6,7 +6,7 @@ using KNOWNFOLDERID = Vanara.PInvoke.Shell32.KNOWNFOLDERID;
 
 namespace Escapade.UI;
 
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
     private const int HistoryMenuLimit = 25;
     private const int PaletteLimit = 50;
@@ -234,6 +234,8 @@ internal sealed class MainForm : Form
         pane.MoveToWorkspaceRequested += MoveToWorkspace;
         pane.FilesDropped += Transfer;
         pane.CopyPathRequested += CopyPaths;
+        pane.TreeRequested += ShowTree;
+        pane.GitRequested += RunGitCommand;
         pane.NewWorkspaceRequested += tabs => NewWorkspace(null, tabs);
         pane.TabMoveRequested += (from, tabs) =>
         {
@@ -326,6 +328,7 @@ internal sealed class MainForm : Form
 
         // After the panes have loaded, which clears their status bars, so problems stay visible.
         _data.Load(this);
+        Task.Run(ForgetOldComparisons);
         if (_sessionProblem is not null)
             _active.ShowError(_sessionProblem);
         SingleInstance.Listen(this, (cwd, args) => OpenFromCommandLine(cwd, args, activate: true), _listening.Token);
@@ -397,6 +400,11 @@ internal sealed class MainForm : Form
             [C.ToggleLeftPane] = ToggleLeftPane,
             [C.Refresh] = () => _active.Reload(),
             [C.ToggleHidden] = () => _active.ToggleHidden(),
+            [C.ToggleIgnored] = () => _active.ToggleIgnored(),
+            [C.GitChangedFiles] = () => RunGitCommand(C.GitChangedFiles),
+            [C.GitOpenOnWeb] = () => RunGitCommand(C.GitOpenOnWeb),
+            [C.GitCopyWebLink] = () => RunGitCommand(C.GitCopyWebLink),
+            [C.GitCompare] = () => RunGitCommand(C.GitCompare),
             [C.CopyToOther] = () => _active.RequestTransfer(TransferKind.Copy),
             [C.MoveToOther] = () => _active.RequestTransfer(TransferKind.Move),
             [C.CopyToFolder] = () => ShowTransferTo(TransferKind.Copy),
@@ -416,6 +424,7 @@ internal sealed class MainForm : Form
             [C.SelectAll] = () => _active.SelectAll(),
             [C.Reveal] = () => _active.RevealInExplorer(),
             [C.OpenIn] = ShowOpenIn,
+            [C.DirectoryTree] = () => ShowTree(_active.CurrentPath),
             [C.SearchInEverything] = SearchFolderInEverything,
             [C.WindowsMenu] = () => _active.ShowWindowsMenu(),
             [C.OpenInNewTab] = () => _active.OpenFocusedInNewTab(),
@@ -870,6 +879,17 @@ internal sealed class MainForm : Form
             items.Add(item);
             return item;
         }
+    }
+
+    /// <summary>Opens the tree window. It stays open beside this one, so several can be compared.</summary>
+    private void ShowTree(string folder)
+    {
+        if (PathUtil.IsComputerRoot(folder))
+        {
+            _active.ShowInfo("Go into a folder or pick a drive first, to see its tree.");
+            return;
+        }
+        new TreeWindow(folder, Font).Show(this);
     }
 
     private void ShowOpenIn()

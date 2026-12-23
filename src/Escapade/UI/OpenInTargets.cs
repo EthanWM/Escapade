@@ -28,12 +28,34 @@ internal static class OpenInTargets
         Add("Command Prompt", Find("cmd.exe"), _ => "");
         Add("Git Bash", Find("git-bash.exe", Path.Combine(ProgramFiles, "Git", "git-bash.exe")),
             folder => $"--cd={Quote(folder)}");
-        Add("Visual Studio Code", Find("Code.exe",
-                Path.Combine(LocalAppData, "Programs", "Microsoft VS Code", "Code.exe"),
-                Path.Combine(ProgramFiles, "Microsoft VS Code", "Code.exe")),
-            Quote, runInFolder: false);
+        Add("Visual Studio Code", FindVsCode(), Quote, runInFolder: false);
+        Add("Visual Studio Code Insiders", FindVsCodeInsiders(), Quote, runInFolder: false);
         Add("File Explorer", Find("explorer.exe"), Quote, runInFolder: false);
         return found;
+    }
+
+    private static string? FindVsCode() => Find("Code.exe",
+        Path.Combine(LocalAppData, "Programs", "Microsoft VS Code", "Code.exe"),
+        Path.Combine(ProgramFiles, "Microsoft VS Code", "Code.exe"));
+
+    private static string? FindVsCodeInsiders() => Find("Code - Insiders.exe",
+        Path.Combine(LocalAppData, "Programs", "Microsoft VS Code Insiders", "Code - Insiders.exe"),
+        Path.Combine(ProgramFiles, "Microsoft VS Code Insiders", "Code - Insiders.exe"));
+
+    /// <summary>Shows two files side by side in VS Code. Returns an error message, or null on success.</summary>
+    public static string? Compare(string before, string after)
+    {
+        if ((FindVsCodeInsiders() ?? FindVsCode()) is not { } code)
+            return "Comparing needs VS Code, or a diff tool set in your git settings (diff.tool).";
+        try
+        {
+            Process.Start(new ProcessStartInfo(code, ["--diff", before, after]) { UseShellExecute = false })?.Dispose();
+            return null;
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            return $"Couldn't open VS Code: {ex.Message}";
+        }
     }
 
     /// <summary>Starts the target on the folder. Returns an error message, or null on success.</summary>

@@ -14,6 +14,8 @@ normal build with MSB3021/MSB3027. Don't close it; build and test into a folder 
 - `src/Escapade/Core`: logic without UI, unit tested. Put new rules here where possible.
 - `src/Escapade/UI`: forms and controls. `MainForm` owns workspaces, commands and the palette;
   `FilePane` is one pane (tabs, list, context menus); `TabStrip` only draws tabs and raises events.
+- All git runs through `Core/GitRunner.cs`; the commands using it are in `UI/MainForm.Git.cs`. Tests use real
+  repos made with `TempRepo`.
 - Commands are declared in `Core/Commands.cs` and wired up in `MainForm.BuildCommands`.
 
 ## Gotchas

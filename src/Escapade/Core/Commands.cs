@@ -38,6 +38,12 @@ public static class CommandCatalog
     public const string NewFolder = "file.newFolder";
     public const string SelectAll = "file.selectAll";
     public const string Reveal = "file.revealInExplorer";
+    public const string ToggleIgnored = "view.toggleIgnored";
+    public const string GitChangedFiles = "git.changedFiles";
+    public const string GitOpenOnWeb = "git.openOnWeb";
+    public const string GitCopyWebLink = "git.copyWebLink";
+    public const string GitCompare = "git.compare";
+    public const string DirectoryTree = "file.directoryTree";
     public const string OpenIn = "file.openLocationIn";
     public const string WindowsMenu ="file.windowsMenu";
     public const string SearchInEverything = "search.everything";
@@ -101,6 +107,7 @@ public static class CommandCatalog
             new(ToggleLeftPane, "Show or hide the left pane", A, "ctrl+b"),
             new(Refresh, "Refresh", A, "ctrl+r", "browserrefresh"),
             new(ToggleHidden, "Show or hide hidden items", A, "ctrl+h"),
+            new(ToggleIgnored, "Show or hide what git ignores", A, "ctrl+shift+h"),
             new(CopyToOther, "Copy to the other pane", L, "f5"),
             new(MoveToOther, "Move to the other pane", L, "f6"),
             new(CopyToFolder, "Copy to a folder…", L, "shift+f5"),
@@ -119,6 +126,7 @@ public static class CommandCatalog
             new(SelectAll, "Select all", L, "ctrl+a"),
             new(Reveal, "Reveal in Explorer", L, "ctrl+shift+e"),
             new(OpenInNewTab, "Open the folder in a new tab", L, "ctrl+enter"),
+            new(DirectoryTree, "Directory tree of this folder…", A, "ctrl+shift+d"),
             new(OpenIn, "Open current location in…", A),
             new(SearchInEverything, "Search this folder in Everything", A),
             new(WindowsMenu, "Show the Windows context menu", L),
@@ -144,6 +152,10 @@ public static class CommandCatalog
         list.Add(new(DeleteWorkspace, "Delete this workspace…", A));
         list.Add(new(ReopenWorkspace, "Reopen the deleted workspace", A));
         list.Add(new(RepoWorkspace, "Open this git repo's workspace", A, "alt+shift+w"));
+        list.Add(new(GitChangedFiles, "Git: changed files in this repo…", A, "ctrl+shift+g"));
+        list.Add(new(GitOpenOnWeb, "Git: open on GitHub or GitLab", L));
+        list.Add(new(GitCopyWebLink, "Git: copy the GitHub or GitLab link", L));
+        list.Add(new(GitCompare, "Git: compare with the last commit", L));
         list.Add(new(EditKeybindings, "Edit keybindings", A));
         list.Add(new(EditBookmarks, "Edit the bookmarks file", A));
         list.Add(new(OpenSettingsFolder, "Open the settings folder", A));

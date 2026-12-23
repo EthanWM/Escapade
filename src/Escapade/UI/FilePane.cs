@@ -51,6 +51,7 @@ internal sealed class FilePane : UserControl
     private EntryComparer _comparer = EntryComparer.Default;
     private string _filter = "";
     private bool _showHidden = true;
+    private bool _hideIgnored;
     private bool _isActive;
 
     // Until the user moves the selection themselves, the pane keeps choosing it: the first item,
@@ -305,6 +306,12 @@ internal sealed class FilePane : UserControl
 
     /// <summary>Files were dropped on this pane: the files, the folder they go in, and whether to copy or move.</summary>
     public event Action<FilePane, IReadOnlyList<string>, string, TransferKind>? FilesDropped;
+
+    /// <summary>The user picked a git command from the menu: its id, and the paths it's for.</summary>
+    public event Action<FilePane, string, IReadOnlyList<string>>? GitRequested;
+
+    /// <summary>The user asked for the directory tree of a folder.</summary>
+    public event Action<string>? TreeRequested;
 
     /// <summary>The user asked for paths as text on the clipboard.</summary>
     public event Action<FilePane, IReadOnlyList<string>, PathStyle>? CopyPathRequested;
@@ -1040,6 +1047,10 @@ internal sealed class FilePane : UserControl
         else if (status is null && shown)
             _list.Columns.Remove(_gitColumn);
         _list.Invalidate();
+        if (_editing)
+            _reloadAfterEdit |= _hideIgnored; // moving rows now would cancel the rename
+        else if (_hideIgnored)
+            RebuildView(preserveScroll: true);
     }
 
     private static string GitText(GitState state) => state switch
@@ -1228,13 +1239,17 @@ internal sealed class FilePane : UserControl
 
     private List<FileEntry> ComputeView()
     {
-        if (_filter.Length == 0 && _showHidden)
+        // Inside an ignored folder everything is ignored, and hiding it all would just look empty.
+        var ignoring = _hideIgnored && _git is { FolderIgnored: false } ? _git : null;
+        if (_filter.Length == 0 && _showHidden && ignoring is null)
             return _all;
 
         var result = new List<FileEntry>();
         foreach (var entry in _all)
         {
             if (!_showHidden && entry.IsHidden)
+                continue;
+            if (ignoring?.StateOf(entry.Name) == GitState.Ignored)
                 continue;
             if (_filter.Length > 0 && !entry.DisplayName.Contains(_filter, StringComparison.OrdinalIgnoreCase))
                 continue;
@@ -1367,6 +1382,12 @@ internal sealed class FilePane : UserControl
     public void ToggleHidden()
     {
         _showHidden = !_showHidden;
+        RebuildView(preserveScroll: false);
+    }
+
+    public void ToggleIgnored()
+    {
+        _hideIgnored = !_hideIgnored;
         RebuildView(preserveScroll: false);
     }
 
@@ -1662,7 +1683,22 @@ internal sealed class FilePane : UserControl
         var delete = Add("Delete", CommandCatalog.Delete, () => DeleteSelection(permanent: false));
         menu.Items.Add(new ToolStripSeparator());
         var newFolder = Add("New folder", CommandCatalog.NewFolder, CreateFolder);
+        Add("Directory tree…", CommandCatalog.DirectoryTree, () =>
+        {
+            // The folder right-clicked, or else the one shown.
+            if (!_menuOnBackground && FocusedEntry() is { IsContainer: true } entry)
+                TreeRequested?.Invoke(PathUtil.Combine(_location, entry));
+            else
+                TreeRequested?.Invoke(_location);
+        });
         Add("Reveal in Explorer", CommandCatalog.Reveal, RevealInExplorer);
+        var gitMenu = new ToolStripMenuItem("Git");
+        AddGit("Open on GitHub or GitLab", CommandCatalog.GitOpenOnWeb);
+        AddGit("Copy the link", CommandCatalog.GitCopyWebLink);
+        var compare = AddGit("Compare with the last commit", CommandCatalog.GitCompare);
+        gitMenu.DropDownItems.Add(new ToolStripSeparator());
+        AddGit("Changed files in this repo…", CommandCatalog.GitChangedFiles);
+        menu.Items.Add(gitMenu);
         menu.Items.Add(new ToolStripSeparator());
         var more = Add("Show more options", null, () =>
         {
@@ -1705,9 +1741,25 @@ internal sealed class FilePane : UserControl
             pasteItem.Enabled = pasteInto is not null && ShellClipboard.HasFiles();
             rename.Enabled = inFolder && FocusedEntry() is { Kind: not EntryKind.Drive };
             newFolder.Enabled = inFolder;
+            gitMenu.Visible = _git is not null;
+            compare.Enabled = !_menuOnBackground && targets == 1 && !CommandTargets()[0].IsContainer;
             copyPath.Enabled = inFolder || (!_menuOnBackground && FocusedEntry() is not null);
         };
         return menu;
+
+        ToolStripMenuItem AddGit(string text, string command)
+        {
+            var item = new ToolStripMenuItem(text);
+            // Once the menu has closed, or a palette it opens would lose focus and close too.
+            item.Click += (_, _) =>
+            {
+                var paths = GitTargets(ofFolder: _menuOnBackground);
+                BeginInvoke(() => GitRequested?.Invoke(this, command, paths));
+            };
+            gitMenu.DropDownItems.Add(item);
+            commandItems.Add((item, command));
+            return item;
+        }
 
         void AddPathStyle(string text, string command, PathStyle style)
         {
@@ -1841,6 +1893,10 @@ internal sealed class FilePane : UserControl
     /// <summary>Full paths of what a command should act on: the selection, or the focused item.</summary>
     public List<string> GetCommandPaths() =>
         CommandTargets().Select(e => PathUtil.Combine(_location, e)).ToList();
+
+    /// <summary>What a git command acts on: the selection, or the folder shown if there isn't one.</summary>
+    public IReadOnlyList<string> GitTargets(bool ofFolder = false) =>
+        !ofFolder && GetCommandPaths() is { Count: > 0 } paths ? paths : [_location];
 
     /// <summary>Puts the selection's paths on the clipboard as text, or the shown folder's if nothing's selected.</summary>
     public void CopyPath(PathStyle style, bool ofFolder = false)
@@ -2228,6 +2284,8 @@ internal sealed class FilePane : UserControl
             text += $"  ·  {count:N0} selected";
         if (!_showHidden)
             text += "  ·  hidden items not shown (Ctrl+H)";
+        if (_hideIgnored && _git is { FolderIgnored: false })
+            text += $"  ·  ignored items not shown{(Shortcut(CommandCatalog.ToggleIgnored) is { } key ? $" ({key})" : "")}";
         if (_filter.Length > 0)
             text += "  ·  Esc clears filter";
         _statusLabel.Text = text;
